@@ -1819,6 +1819,10 @@ body {
   line-height: 1.5;
 }
 
+.save-error { margin-bottom: 16px; }
+.save-error .link-button { margin-left: auto; }
+.conversation-error { margin: 0 16px 12px; }
+
 .chat-panel { display: flex; flex-direction: column; min-height: 610px; overflow: hidden; }
 
 .chat-header {

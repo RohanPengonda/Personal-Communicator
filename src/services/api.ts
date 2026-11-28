@@ -6,7 +6,7 @@ import type {
   ProgressStats,
   TrainingMode
 } from '../types';
-import { authHeaders, clearPasscode, UNAUTHORIZED_EVENT } from './auth';
+import { UNAUTHORIZED_EVENT } from './auth';
 
 // In dev the Vite page runs on :5173 and the API on :3001, so use an absolute
 // URL. In a production build the Express server serves the page itself, so a
@@ -23,19 +23,57 @@ const EMPTY_STATS: ProgressStats = {
   comparisons: []
 };
 
-async function request<T>(path: string, options?: RequestInit): Promise<T | null> {
+export class ApiError extends Error {
+  readonly status?: number;
+
+  constructor(message: string, status?: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
+async function readError(response: Response): Promise<string> {
   try {
-    const response = await fetch(`${API_BASE}${path}`, {
+    const data = await response.json() as { error?: string };
+    return data?.error || '';
+  } catch {
+    return '';
+  }
+}
+
+async function request<T>(path: string, options?: RequestInit): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
       ...options,
-      headers: { ...authHeaders(), ...options?.headers }
+      credentials: 'include',
+      headers: { ...options?.headers }
     });
-    if (response.status === 401) {
-      clearPasscode();
-      window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
-      return null;
-    }
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return await response.json();
+  } catch {
+    throw new ApiError(`Cannot reach the API server at ${API_BASE}. Start the server, then try again.`);
+  }
+
+  if (response.status === 401) {
+    window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+    throw new ApiError('Passcode required. Unlock the app again.', 401);
+  }
+  if (!response.ok) {
+    throw new ApiError(await readError(response) || `HTTP ${response.status}`, response.status);
+  }
+  try {
+    return await response.json() as T;
+  } catch {
+    throw new ApiError('The server returned an invalid response.');
+  }
+}
+
+// Read-only calls keep the old tolerant behavior so the UI can render with
+// empty defaults when the API is unavailable. Mutations use request() directly
+// so failures surface instead of looking like successful saves.
+async function requestSafe<T>(path: string, options?: RequestInit): Promise<T | null> {
+  try {
+    return await request<T>(path, options);
   } catch (error) {
     console.warn(`API request failed: ${path}`, error);
     return null;
@@ -54,19 +92,47 @@ function buildQuery(query: SessionQuery): string {
 }
 
 export const api = {
-  getAuthStatus: () => request<{ enabled: boolean }>('/auth-status').then((s) => s ?? { enabled: false }),
+  getAuthStatus: () =>
+    requestSafe<{ enabled: boolean; authenticated: boolean }>('/auth-status')
+      .then((status) => status ?? { enabled: false, authenticated: true }),
+
+  login: async (passcode: string) => {
+    let response: Response;
+    try {
+      response = await fetch(`${API_BASE}/auth/login`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode })
+      });
+    } catch {
+      throw new ApiError('Cannot reach the API server. Start the server, then try again.');
+    }
+    if (!response.ok) {
+      throw new ApiError(await readError(response) || 'Could not unlock the app.', response.status);
+    }
+    await response.json();
+  },
+
+  logout: async () => {
+    try {
+      await fetch(`${API_BASE}/auth/logout`, { method: 'POST', credentials: 'include' });
+    } catch {
+      // Locking the UI is still useful even if the server is unreachable.
+    }
+  },
 
   getSessions: (query: SessionQuery = {}) =>
-    request<SessionPage>(`/sessions${buildQuery(query)}`).then((page) => page ?? EMPTY_PAGE),
+    requestSafe<SessionPage>(`/sessions${buildQuery(query)}`).then((page) => page ?? EMPTY_PAGE),
 
   getSession: (id: string) =>
-    request<Session>(`/sessions/${encodeURIComponent(id)}`),
+    requestSafe<Session>(`/sessions/${encodeURIComponent(id)}`),
 
   getLatestSessions: () =>
-    request<Partial<Record<TrainingMode, Session>>>('/sessions/latest').then((result) => result ?? {}),
+    requestSafe<Partial<Record<TrainingMode, Session>>>('/sessions/latest').then((result) => result ?? {}),
 
   getProgressStats: () =>
-    request<ProgressStats>('/sessions/stats').then((stats) => stats ?? EMPTY_STATS),
+    requestSafe<ProgressStats>('/sessions/stats').then((stats) => stats ?? EMPTY_STATS),
 
   uploadRecording: async (sessionId: string, blob: Blob) => {
     const result = await request<{ success: boolean; url: string }>(
@@ -77,14 +143,11 @@ export const api = {
         body: blob
       }
     );
-    return result?.url ?? null;
+    return result.url;
   },
 
   deleteSession: async (sessionId: string) => {
-    const result = await request<{ success: boolean }>(`/sessions/${encodeURIComponent(sessionId)}`, {
-      method: 'DELETE'
-    });
-    return !!result?.success;
+    await request(`/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
   },
 
   deleteSessions: async (sessionIds: string[]) => {
@@ -93,11 +156,11 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ids: sessionIds })
     });
-    return result?.deleted ?? 0;
+    return result.deleted;
   },
 
   getStorage: () =>
-    request<{ bytes: number; count: number; retentionDays: number }>('/storage').then(
+    requestSafe<{ bytes: number; count: number; retentionDays: number }>('/storage').then(
       (info) => info ?? { bytes: 0, count: 0, retentionDays: 0 }
     ),
 
@@ -105,34 +168,29 @@ export const api = {
     const result = await request<{ success: boolean; removed: number }>('/recordings/cleanup', {
       method: 'POST'
     });
-    return result?.removed ?? 0;
+    return result.removed;
   },
 
   saveSession: async (session: Session) => {
-    const result = await request<{ success: boolean }>('/sessions', {
+    await request('/sessions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(session)
     });
-    return !!result?.success;
   },
 
   getConversations: () =>
-    request<SavedConversation[]>('/conversations').then((conversations) => conversations ?? []),
+    requestSafe<SavedConversation[]>('/conversations').then((conversations) => conversations ?? []),
 
   saveConversation: async (conversation: SavedConversation) => {
-    const result = await request<{ success: boolean }>('/conversations', {
+    await request('/conversations', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(conversation)
     });
-    return !!result?.success;
   },
 
   deleteConversation: async (conversationId: string) => {
-    const result = await request<{ success: boolean }>(`/conversations/${conversationId}`, {
-      method: 'DELETE'
-    });
-    return !!result?.success;
+    await request(`/conversations/${encodeURIComponent(conversationId)}`, { method: 'DELETE' });
   }
 };

@@ -11,7 +11,7 @@ import type {
   InterviewStartResult
 } from '../types';
 import { API_BASE } from './api';
-import { authHeaders, clearPasscode, UNAUTHORIZED_EVENT } from './auth';
+import { UNAUTHORIZED_EVENT } from './auth';
 
 const REQUEST_TIMEOUT_MS = 100000;
 
@@ -40,7 +40,8 @@ async function post<T>(path: string, body: unknown): Promise<T> {
   try {
     response = await fetch(`${API_BASE}${path}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
     });
@@ -53,7 +54,6 @@ async function post<T>(path: string, body: unknown): Promise<T> {
   }
 
   if (response.status === 401) {
-    clearPasscode();
     window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
     throw new Error('Passcode required. Please unlock the app again.');
   }

@@ -25,6 +25,7 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [cameraActive, setCameraActive] = useState(false);
   const [noSpeech, setNoSpeech] = useState(false);
+  const [uploadWarning, setUploadWarning] = useState('');
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -67,6 +68,7 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
     setPaceWpm(0);
     setTimerSeconds(0);
     setNoSpeech(false);
+    setUploadWarning('');
     wordTimingsRef.current = [];
     setIsRecording(true);
 
@@ -129,7 +131,15 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
     };
 
     const evalResult = await evaluateSession(evalInput);
-    const mediaUrl = recording ? (await api.uploadRecording(sessionId, recording)) ?? undefined : undefined;
+    let mediaUrl: string | undefined;
+    if (recording) {
+      try {
+        mediaUrl = await api.uploadRecording(sessionId, recording);
+      } catch (error) {
+        console.warn('Recording upload failed:', error);
+        setUploadWarning('The video could not be uploaded. The session will still be saved without it.');
+      }
+    }
 
     const attemptNum = previousAttemptSession ? previousAttemptSession.attemptNumber + 1 : 1;
 
@@ -236,6 +246,12 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
             <div className="no-speech">
               <AlertCircle className="w-4 h-4" />
               <span>No speech detected. Nothing was analyzed — press start to try again.</span>
+            </div>
+          )}
+          {uploadWarning && (
+            <div className="no-speech">
+              <AlertCircle className="w-4 h-4" />
+              <span>{uploadWarning}</span>
             </div>
           )}
         </aside>

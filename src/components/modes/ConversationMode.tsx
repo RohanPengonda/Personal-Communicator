@@ -29,6 +29,7 @@ export const ConversationMode: React.FC<Props> = ({ onSessionComplete, previousA
   const [conversations, setConversations] = useState<SavedConversation[]>([]);
   const [conversationId, setConversationId] = useState(() => `conversation-${crypto.randomUUID()}`);
   const [showHistory, setShowHistory] = useState(false);
+  const [saveError, setSaveError] = useState('');
   const recognitionRef = useRef<any>(null);
   const voiceEnabledRef = useRef(false);
   const bottomRef = useRef<HTMLDivElement>(null);
@@ -60,11 +61,17 @@ export const ConversationMode: React.FC<Props> = ({ onSessionComplete, previousA
       utterances: history
     };
 
-    await api.saveConversation(conversation);
-    setConversations((items) => [
-      conversation,
-      ...items.filter((item) => item.id !== conversation.id)
-    ]);
+    try {
+      await api.saveConversation(conversation);
+      setSaveError('');
+      setConversations((items) => [
+        conversation,
+        ...items.filter((item) => item.id !== conversation.id)
+      ]);
+    } catch (error) {
+      console.warn('Conversation save failed:', error);
+      setSaveError('This conversation could not be saved. It is still available until you leave this page.');
+    }
   };
 
   const speak = (text: string) => {
@@ -193,8 +200,14 @@ export const ConversationMode: React.FC<Props> = ({ onSessionComplete, previousA
   };
 
   const deleteConversation = async (conversationIdToDelete: string) => {
-    await api.deleteConversation(conversationIdToDelete);
-    setConversations((items) => items.filter((item) => item.id !== conversationIdToDelete));
+    try {
+      await api.deleteConversation(conversationIdToDelete);
+      setSaveError('');
+      setConversations((items) => items.filter((item) => item.id !== conversationIdToDelete));
+    } catch (error) {
+      console.warn('Conversation delete failed:', error);
+      setSaveError('That conversation could not be deleted. Try again.');
+    }
   };
 
   const finishConversation = async () => {
@@ -281,6 +294,10 @@ export const ConversationMode: React.FC<Props> = ({ onSessionComplete, previousA
             </button>
           </div>
         </div>
+
+        {saveError && (
+          <div className="interview-error conversation-error" role="alert">{saveError}</div>
+        )}
 
         <div className="chat-scroll">
           {utterances.map((utterance) => (

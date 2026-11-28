@@ -1,6 +1,5 @@
 import type { Session } from '../types';
 import { API_BASE } from './api';
-import { withAuth } from './auth';
 
 function triggerDownload(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
@@ -50,7 +49,7 @@ export function exportSessionJson(session: Session) {
 export function exportRecording(session: Session) {
   if (!session.mediaUrl) return;
   const link = document.createElement('a');
-  link.href = withAuth(`${API_BASE}/recordings/${encodeURIComponent(session.id)}/download`)!;
+  link.href = `${API_BASE}/recordings/${encodeURIComponent(session.id)}/download`;
   link.download = session.id;
   document.body.appendChild(link);
   link.click();

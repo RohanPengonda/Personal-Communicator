@@ -33,7 +33,7 @@ This starts both the API server and the Vite app together. Alternatively, run `n
 
 Copy `.env.example` to `.env` to configure it. AI keys are read **only by the server** (never bundled into the browser). Set `GEMINI_API_KEY` and/or `OPENROUTER_API_KEY`. Gemini is tried first; if it fails or hits its quota, the same request automatically retries with OpenRouter. OpenRouter uses `openrouter/free` by default and appends `:online` for web-sourced interviews (a small per-search fee still applies). Without either key, non-interview modes use the local mock scoring engine, but interviews still require a configured AI provider.
 
-By default the server binds to `127.0.0.1` only, so recordings and History are not reachable from other devices. If you deliberately want LAN access, set `HOST=0.0.0.0` **and** set `APP_PASSCODE` to require a login. With a passcode configured, the app shows a lock screen; use the lock icon in the top bar to clear the saved passcode. The passcode is stored in that browser's `localStorage` and sent with every API and recording request.
+By default the server binds to `127.0.0.1` only, so recordings and History are not reachable from other devices. If you deliberately want LAN access, set `HOST=0.0.0.0` **and** set `APP_PASSCODE` to require a login. With a passcode configured, the app shows a lock screen; use the lock icon in the top bar to sign out. A successful login sets an HttpOnly, SameSite cookie, so the raw passcode is never stored in the browser or sent in recording URLs. Repeated failed logins are rate-limited. Set `CORS_ORIGINS` if you host the frontend on a different origin; production is same-origin by default.
 
 ## Online speech and transcription
 

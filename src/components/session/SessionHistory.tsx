@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useState } from 'react';
 import type { SessionPage, SessionQuery, TrainingMode } from '../../types';
 import { api } from '../../services/api';
 import { exportRecording, exportSessionJson, exportTranscript } from '../../services/exportService';
-import { withAuth } from '../../services/auth';
 import { InterviewReview } from './InterviewReview';
 import {
   History,
@@ -78,19 +77,26 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
   const runDelete = async () => {
     if (!confirm) return;
     const ids = confirm.ids;
-    const deleted = ids.length === 1
-      ? await api.deleteSession(ids[0])
-        ? 1 : 0
-      : await api.deleteSessions(ids);
-    setConfirm(null);
-    setChecked((current) => current.filter((id) => !ids.includes(id)));
-    setNotice(`${deleted} session${deleted === 1 ? '' : 's'} deleted.`);
-    reload();
+    try {
+      if (ids.length === 1) await api.deleteSession(ids[0]);
+      else await api.deleteSessions(ids);
+      setNotice(`${ids.length} session${ids.length === 1 ? '' : 's'} deleted.`);
+    } catch (error) {
+      setNotice(`Could not delete ${ids.length === 1 ? 'session' : 'sessions'}: ${(error as Error).message}`);
+    } finally {
+      setConfirm(null);
+      setChecked((current) => current.filter((id) => !ids.includes(id)));
+      reload();
+    }
   };
 
   const handleCleanup = async () => {
-    const removed = await api.cleanupRecordings();
-    setNotice(removed > 0 ? `Removed ${removed} expired recording(s).` : 'No expired recordings.');
+    try {
+      const removed = await api.cleanupRecordings();
+      setNotice(removed > 0 ? `Removed ${removed} expired recording(s).` : 'No expired recordings.');
+    } catch (error) {
+      setNotice(`Cleanup failed: ${(error as Error).message}`);
+    }
     reload();
   };
 
@@ -234,7 +240,7 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
               </div>
 
               {selected.mediaUrl ? (
-                <video ref={videoRef} className="session-video" controls src={withAuth(selected.mediaUrl)} />
+                <video ref={videoRef} className="session-video" controls src={selected.mediaUrl} />
               ) : (
                 <div className="media-empty">
                   <Video className="w-7 h-7" />

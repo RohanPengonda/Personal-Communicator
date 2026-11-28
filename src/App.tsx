@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import type { Session, TrainingMode } from './types';
+import { AlertCircle } from 'lucide-react';
 import { Navbar, type ActiveTab } from './components/layout/Navbar';
 import { PasscodeGate } from './components/layout/PasscodeGate';
 import { ModesHub } from './components/modes/ModesHub';
@@ -7,7 +8,7 @@ import { SessionComplete } from './components/session/SessionComplete';
 import { SessionHistory } from './components/session/SessionHistory';
 import { ProgressDashboard } from './components/session/ProgressDashboard';
 import { api } from './services/api';
-import { clearPasscode, getPasscode, setPasscode, UNAUTHORIZED_EVENT } from './services/auth';
+import { UNAUTHORIZED_EVENT } from './services/auth';
 
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<ActiveTab>('LIVE_COACH');
@@ -16,10 +17,11 @@ export const App: React.FC = () => {
   const [lastSessions, setLastSessions] = useState<Partial<Record<TrainingMode, Session>>>({});
   const [needsLogin, setNeedsLogin] = useState(false);
   const [authEpoch, setAuthEpoch] = useState(0);
+  const [saveError, setSaveError] = useState('');
 
   useEffect(() => {
     void api.getAuthStatus().then((status) => {
-      if (status.enabled && !getPasscode()) setNeedsLogin(true);
+      if (status.enabled && !status.authenticated) setNeedsLogin(true);
     });
     const onUnauthorized = () => setNeedsLogin(true);
     window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
@@ -34,24 +36,35 @@ export const App: React.FC = () => {
 
   const selectTab = (tab: ActiveTab) => {
     setCompletedSession(null);
+    setSaveError('');
     setActiveTab(tab);
     setActiveMode(tab === 'HISTORY' || tab === 'PROGRESS' ? null : tab);
   };
 
+  const persistSession = async (session: Session) => {
+    try {
+      await api.saveSession(session);
+      setSaveError('');
+    } catch (error) {
+      setSaveError(`Session completed but could not be saved: ${(error as Error).message}`);
+    }
+  };
+
   const handleSessionComplete = async (session: Session) => {
-    await api.saveSession(session);
+    await persistSession(session);
     setLastSessions((current) => ({ ...current, [session.mode]: session }));
     setCompletedSession(session);
   };
 
-  const handleUnlock = (passcode: string) => {
-    setPasscode(passcode);
+  const handleUnlock = async (passcode: string) => {
+    await api.login(passcode);
     setNeedsLogin(false);
+    setSaveError('');
     setAuthEpoch((value) => value + 1);
   };
 
   const handleLock = () => {
-    clearPasscode();
+    void api.logout();
     setNeedsLogin(true);
   };
 
@@ -66,6 +79,16 @@ export const App: React.FC = () => {
       />
 
       <main className="flex-1 w-full max-w-6xl mx-auto px-4 lg:px-8 py-6">
+        {saveError && completedSession && (
+          <div className="interview-error save-error" role="alert">
+            <AlertCircle className="w-4 h-4" />
+            <span>{saveError}</span>
+            <button onClick={() => void persistSession(completedSession)} className="link-button">
+              Retry save
+            </button>
+          </div>
+        )}
+
         {activeTab === 'HISTORY' ? (
           <SessionHistory onPractice={(mode) => selectTab(mode)} />
         ) : activeTab === 'PROGRESS' ? (

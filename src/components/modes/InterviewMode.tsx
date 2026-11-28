@@ -387,7 +387,15 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
 
       const sessionId = `sess-${crypto.randomUUID()}`;
       const recording = await (recorderRef.current?.stop() ?? Promise.resolve(null));
-      const mediaUrl = recording ? (await api.uploadRecording(sessionId, recording)) ?? undefined : undefined;
+      let mediaUrl: string | undefined;
+      if (recording) {
+        try {
+          mediaUrl = await api.uploadRecording(sessionId, recording);
+        } catch (error) {
+          console.warn('Recording upload failed:', error);
+          setError('The video could not be uploaded. The session will still be saved without it.');
+        }
+      }
       recorderRef.current = null;
 
       const utterances: Utterance[] = chatRef.current.map((item) => ({

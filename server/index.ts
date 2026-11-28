@@ -1,6 +1,7 @@
 import './env.ts';
-import express from 'express';
+import express, { type Request } from 'express';
 import cors from 'cors';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import path from 'path';
 import { existsSync } from 'fs';
 import { mkdir, stat, unlink, writeFile } from 'fs/promises';
@@ -20,17 +21,126 @@ const distDir = path.resolve(process.cwd(), 'dist');
 const retentionDays = Number(process.env.RECORDING_RETENTION_DAYS || 30);
 const appPasscode = process.env.APP_PASSCODE || '';
 
-app.use(cors());
+// Production is served from the same origin, so it needs no CORS entries. In
+// development the Vite app runs on a separate port and must be allowlisted.
+const defaultDevOrigins = 'http://localhost:5173,http://127.0.0.1:5173';
+const allowedOrigins = new Set(
+  (process.env.CORS_ORIGINS || (process.env.NODE_ENV === 'production' ? '' : defaultDevOrigins))
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean)
+);
+
+app.use(cors({
+  origin: (origin, callback) => callback(null, !origin || allowedOrigins.has(origin)),
+  credentials: true
+}));
 app.use(express.json());
 
-// Optional single-user gate. Empty passcode = no login screen. Tokens are not
-// used: the same passcode is sent as a header by the app and as a query param
-// by <video> elements, which cannot set headers.
-app.get('/api/auth-status', (_req, res) => res.json({ enabled: !!appPasscode }));
+// Optional single-user gate. The browser never stores or sends the raw
+// passcode: a successful login sets an HttpOnly, SameSite cookie signed by the
+// server. <video> and download links send that cookie automatically.
+const SESSION_COOKIE = 'cc_session';
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const LOGIN_LOCK_THRESHOLD = 5;
+const LOGIN_LOCK_MS = 15 * 60 * 1000;
+const authSecret = process.env.AUTH_SECRET || createHash('sha256').update(`cc-session:${appPasscode}`).digest('hex');
+const loginAttempts = new Map<string, { count: number; lockedUntil: number }>();
+
+function readCookies(header?: string): Record<string, string> {
+  const cookies: Record<string, string> = {};
+  for (const part of (header || '').split(';')) {
+    const index = part.indexOf('=');
+    if (index < 0) continue;
+    const key = part.slice(0, index).trim();
+    if (!key) continue;
+    try {
+      cookies[key] = decodeURIComponent(part.slice(index + 1).trim());
+    } catch {
+      cookies[key] = part.slice(index + 1).trim();
+    }
+  }
+  return cookies;
+}
+
+function passcodeMatches(supplied: string): boolean {
+  const expected = createHash('sha256').update(appPasscode).digest();
+  const actual = createHash('sha256').update(supplied).digest();
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+function createSessionToken(): string {
+  const payload = `v1.${Date.now() + SESSION_TTL_MS}.${randomBytes(12).toString('hex')}`;
+  const signature = createHmac('sha256', authSecret).update(payload).digest('base64url');
+  return `${payload}.${signature}`;
+}
+
+function isAuthenticated(req: Request): boolean {
+  if (!appPasscode) return true;
+  const token = readCookies(req.headers.cookie)[SESSION_COOKIE];
+  if (!token) return false;
+  const parts = token.split('.');
+  if (parts.length !== 4 || parts[0] !== 'v1') return false;
+  const expiresAt = Number(parts[1]);
+  if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) return false;
+  const expected = createHmac('sha256', authSecret)
+    .update(`${parts[0]}.${parts[1]}.${parts[2]}`)
+    .digest();
+  const supplied = Buffer.from(parts[3], 'base64url');
+  return supplied.length === expected.length && timingSafeEqual(supplied, expected);
+}
+
+app.get('/api/auth-status', (req, res) => res.json({
+  enabled: !!appPasscode,
+  authenticated: isAuthenticated(req)
+}));
+
+app.post('/api/auth/login', (req, res) => {
+  if (!appPasscode) {
+    res.json({ authenticated: true });
+    return;
+  }
+
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  const now = Date.now();
+  const record = loginAttempts.get(ip);
+  if (record && record.lockedUntil > now) {
+    res.status(429).json({ error: 'Too many failed attempts. Try again later.' });
+    return;
+  }
+
+  const supplied = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+  if (!passcodeMatches(supplied)) {
+    const count = (record && record.lockedUntil <= now ? record.count : 0) + 1;
+    const lockedUntil = count >= LOGIN_LOCK_THRESHOLD ? now + LOGIN_LOCK_MS : 0;
+    loginAttempts.set(ip, { count, lockedUntil });
+    res.status(401).json({
+      error: lockedUntil
+        ? 'Too many failed attempts. Try again later.'
+        : 'Incorrect passcode.'
+    });
+    return;
+  }
+
+  loginAttempts.delete(ip);
+  res.cookie(SESSION_COOKIE, createSessionToken(), {
+    httpOnly: true,
+    sameSite: 'strict',
+    secure: req.secure,
+    maxAge: SESSION_TTL_MS,
+    path: '/'
+  });
+  res.json({ authenticated: true });
+});
+
+app.post('/api/auth/logout', (_req, res) => {
+  res.clearCookie(SESSION_COOKIE, { httpOnly: true, sameSite: 'strict', path: '/' });
+  res.json({ authenticated: false });
+});
+
 app.use(['/api', '/recordings'], (req, res, next) => {
-  if (!appPasscode || req.path === '/auth-status') return next();
-  const supplied = req.get('x-app-passcode') || String(req.query.passcode || '');
-  if (supplied === appPasscode) return next();
+  if (!appPasscode || isAuthenticated(req)) return next();
+  if (['/auth-status', '/auth/login', '/auth/logout'].includes(req.path)) return next();
   res.status(401).json({ error: 'Passcode required' });
 });
 
@@ -505,7 +615,7 @@ app.delete('/api/conversations/:id', async (req, res) => {
 app.use('/api', (_req, res) => res.status(404).json({ error: 'Not found' }));
 
 // When a production build exists, serve the whole app from this one server so
-// no Vite process (or internet connection) is needed at runtime.
+// no separate Vite process is needed at runtime.
 if (existsSync(path.join(distDir, 'index.html'))) {
   app.use(express.static(distDir));
   app.get('/{*splat}', (_req, res) => res.sendFile(path.join(distDir, 'index.html')));
