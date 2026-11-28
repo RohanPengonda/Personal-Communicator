@@ -24,6 +24,7 @@ export class SpeechTracker {
   private audioContext: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
   private mediaStream: MediaStream | null = null;
+  private ownsStream = false;
   private isListening = false;
   private fullTranscript = '';
   private startTime = 0;
@@ -95,8 +96,10 @@ export class SpeechTracker {
     try {
       if (stream) {
         this.mediaStream = stream;
+        this.ownsStream = false;
       } else {
         this.mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        this.ownsStream = true;
       }
 
       this.audioContext = new (window.AudioContext || (window as any).webkitAudioContext)();
@@ -111,39 +114,58 @@ export class SpeechTracker {
     }
   }
 
-  public stop(): Promise<void> {
+  public async stop(): Promise<void> {
     this.isListening = false;
-    const recognition = this.recognition;
-    const recognitionDone = recognition
-      ? new Promise<void>((resolve) => {
-          let done = false;
-          let timeoutId = 0;
-          const finish = () => {
-            if (done) return;
-            done = true;
-            window.clearTimeout(timeoutId);
-            this.emitWordTimings();
-            resolve();
-          };
-          timeoutId = window.setTimeout(finish, 400);
-          recognition.onend = finish;
-          try {
-            recognition.stop();
-          } catch {
-            finish();
-          }
-        })
-      : Promise.resolve();
 
     if (this.animationFrameId) {
       cancelAnimationFrame(this.animationFrameId);
+      this.animationFrameId = 0;
+    }
+    this.analyser = null;
+
+    // Only stop tracks we created. A shared camera/mic stream belongs to the
+    // component that supplied it.
+    const stream = this.mediaStream;
+    const ownsStream = this.ownsStream;
+    this.mediaStream = null;
+    this.ownsStream = false;
+    if (ownsStream) {
+      stream?.getTracks().forEach((track) => track.stop());
     }
 
-    if (this.audioContext && this.audioContext.state !== 'closed') {
-      this.audioContext.close();
+    const audioContext = this.audioContext;
+    this.audioContext = null;
+    if (audioContext && audioContext.state !== 'closed') {
+      try {
+        await audioContext.close();
+      } catch (error) {
+        console.warn('Could not close audio context:', error);
+      }
     }
 
-    return recognitionDone;
+    const recognition = this.recognition;
+    this.recognition = null;
+    if (!recognition) return;
+
+    await new Promise<void>((resolve) => {
+      let done = false;
+      let timeoutId = 0;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        window.clearTimeout(timeoutId);
+        recognition.onend = null;
+        this.emitWordTimings();
+        resolve();
+      };
+      timeoutId = window.setTimeout(finish, 400);
+      recognition.onend = finish;
+      try {
+        recognition.stop();
+      } catch {
+        finish();
+      }
+    });
   }
 
   private emitWordTimings() {

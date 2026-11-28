@@ -30,18 +30,52 @@ export class SessionRecorder {
 
   public stop(): Promise<Blob | null> {
     const recorder = this.recorder;
-    if (!recorder || recorder.state === 'inactive') return Promise.resolve(null);
+    this.recorder = null;
+
+    const buildBlob = () => this.chunks.length
+      ? new Blob(this.chunks, { type: recorder?.mimeType || 'video/webm' })
+      : null;
+
+    if (!recorder || recorder.state === 'inactive') {
+      const blob = buildBlob();
+      this.chunks = [];
+      return Promise.resolve(blob);
+    }
 
     return new Promise((resolve) => {
-      recorder.onstop = () => {
-        const blob = this.chunks.length
-          ? new Blob(this.chunks, { type: recorder.mimeType || 'video/webm' })
-          : null;
-        this.recorder = null;
+      let done = false;
+      let timeoutId: number | null = null;
+      const finish = (blob: Blob | null) => {
+        if (done) return;
+        done = true;
+        if (timeoutId !== null) window.clearTimeout(timeoutId);
+        recorder.onstop = null;
+        recorder.onerror = null;
         this.chunks = [];
         resolve(blob);
       };
-      recorder.stop();
+
+      recorder.onstop = () => finish(buildBlob());
+      recorder.onerror = (event) => {
+        console.warn('MediaRecorder error:', event);
+        finish(buildBlob());
+      };
+      timeoutId = window.setTimeout(() => {
+        console.warn('MediaRecorder stop timed out; saving without the recording.');
+        try {
+          if (recorder.state !== 'inactive') recorder.stop();
+        } catch {
+          // The recorder may already have stopped; finish still resolves.
+        }
+        finish(buildBlob());
+      }, 2000);
+
+      try {
+        recorder.stop();
+      } catch (error) {
+        console.warn('Could not stop MediaRecorder:', error);
+        finish(buildBlob());
+      }
     });
   }
 }

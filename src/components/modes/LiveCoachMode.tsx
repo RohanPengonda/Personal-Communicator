@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import type { Session, TrainingMode, WordTiming } from '../../types';
 import { SpeechTracker } from '../../services/speechService';
 import { evaluateSession } from '../../services/aiCoachService';
@@ -25,41 +25,78 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [cameraActive, setCameraActive] = useState(false);
   const [noSpeech, setNoSpeech] = useState(false);
-  const [uploadWarning, setUploadWarning] = useState('');
+  const [warning, setWarning] = useState('');
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<SessionRecorder | null>(null);
   const speechTrackerRef = useRef<SpeechTracker | null>(null);
   const wordTimingsRef = useRef<WordTiming[]>([]);
-  const timerRef = useRef<any>(null);
+  const timerRef = useRef<number | null>(null);
+
+  const stopRecorder = useCallback(async () => {
+    const recorder = recorderRef.current;
+    recorderRef.current = null;
+    if (!recorder) return null;
+    try {
+      return await recorder.stop();
+    } catch (error) {
+      console.warn('Could not stop recorder:', error);
+      return null;
+    }
+  }, []);
+
+  const stopTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+
+  const stopTracker = useCallback(async () => {
+    const tracker = speechTrackerRef.current;
+    speechTrackerRef.current = null;
+    if (!tracker) return;
+    try {
+      await tracker.stop();
+    } catch (error) {
+      console.warn('Could not stop speech tracker:', error);
+    }
+  }, []);
 
   // Initialize Camera MediaStream
   useEffect(() => {
     const video = videoRef.current;
+    let cancelled = false;
 
     async function setupCamera() {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+        if (cancelled) {
+          stream.getTracks().forEach((track) => track.stop());
+          return;
+        }
         streamRef.current = stream;
         if (video) {
           video.srcObject = stream;
         }
         setCameraActive(true);
       } catch (err) {
-        console.warn('Camera access denied or unavailable:', err);
+        if (!cancelled) console.warn('Camera access denied or unavailable:', err);
       }
     }
-    setupCamera();
+    void setupCamera();
 
     return () => {
-      if (video && video.srcObject) {
-        const stream = video.srcObject as MediaStream;
-        stream.getTracks().forEach((track) => track.stop());
-      }
+      cancelled = true;
+      stopTimer();
+      void stopTracker();
+      void stopRecorder();
+      streamRef.current?.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
+      if (video) video.srcObject = null;
     };
-  }, []);
+  }, [stopRecorder, stopTimer, stopTracker]);
 
   const handleStartRecording = async () => {
     setTranscript('');
@@ -68,7 +105,7 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
     setPaceWpm(0);
     setTimerSeconds(0);
     setNoSpeech(false);
-    setUploadWarning('');
+    setWarning('');
     wordTimingsRef.current = [];
     setIsRecording(true);
 
@@ -93,21 +130,29 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
     });
 
     speechTrackerRef.current = tracker;
-    await tracker.start(streamRef.current ?? undefined);
 
-    timerRef.current = setInterval(() => {
+    try {
+      await tracker.start(streamRef.current ?? undefined);
+    } catch (error) {
+      console.warn('Speech recognition start failed:', error);
+      await stopTracker();
+      await stopRecorder();
+      setIsRecording(false);
+      setWarning('Microphone could not be started. Check browser permissions and try again.');
+      return;
+    }
+
+    stopTimer();
+    timerRef.current = window.setInterval(() => {
       setTimerSeconds((prev) => prev + 1);
     }, 1000);
   };
 
   const handleStopRecording = async () => {
     setIsRecording(false);
-    if (timerRef.current) clearInterval(timerRef.current);
-
-    if (speechTrackerRef.current) {
-      await speechTrackerRef.current.stop();
-    }
-    const recording = await (recorderRef.current?.stop() ?? Promise.resolve(null));
+    stopTimer();
+    await stopTracker();
+    const recording = await stopRecorder();
     const sessionId = `sess-${crypto.randomUUID()}`;
 
     const finalTranscript = (transcript + ' ' + interimText).trim();
@@ -137,7 +182,7 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
         mediaUrl = await api.uploadRecording(sessionId, recording);
       } catch (error) {
         console.warn('Recording upload failed:', error);
-        setUploadWarning('The video could not be uploaded. The session will still be saved without it.');
+        setWarning('The video could not be uploaded. The session will still be saved without it.');
       }
     }
 
@@ -248,10 +293,10 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
               <span>No speech detected. Nothing was analyzed — press start to try again.</span>
             </div>
           )}
-          {uploadWarning && (
+          {warning && (
             <div className="no-speech">
               <AlertCircle className="w-4 h-4" />
-              <span>{uploadWarning}</span>
+              <span>{warning}</span>
             </div>
           )}
         </aside>

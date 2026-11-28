@@ -102,6 +102,18 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
   const startListeningRef = useRef<() => Promise<void>>(async () => {});
   const finishAnswerRef = useRef<() => Promise<void>>(async () => {});
 
+  const stopRecorder = useCallback(async () => {
+    const recorder = recorderRef.current;
+    recorderRef.current = null;
+    if (!recorder) return null;
+    try {
+      return await recorder.stop();
+    } catch (error) {
+      console.warn('Could not stop recorder:', error);
+      return null;
+    }
+  }, []);
+
   useEffect(() => {
     phaseRef.current = phase;
     chatRef.current = chat;
@@ -121,9 +133,12 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
   useEffect(() => () => {
     if (silenceIntervalRef.current !== null) window.clearInterval(silenceIntervalRef.current);
     void trackerRef.current?.stop();
+    trackerRef.current = null;
+    void stopRecorder();
     cameraStreamRef.current?.getTracks().forEach((track) => track.stop());
+    cameraStreamRef.current = null;
     window.speechSynthesis?.cancel();
-  }, []);
+  }, [stopRecorder]);
 
   const appendChat = useCallback((item: Omit<ChatItem, 'id' | 'seconds' | 'timestamp'>) => {
     const full: ChatItem = {
@@ -207,6 +222,7 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
     try {
       await tracker.start(cameraStreamRef.current ?? undefined);
     } catch {
+      await tracker.stop();
       setError('Microphone could not be started. Check browser permissions and try again.');
       return;
     }
@@ -327,11 +343,6 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
     chatRef.current = [];
     setChat([]);
 
-    if (cameraStreamRef.current) {
-      const recorder = new SessionRecorder();
-      if (recorder.start(cameraStreamRef.current)) recorderRef.current = recorder;
-    }
-
     phaseRef.current = 'chat';
     setPhase('chat');
     isThinkingRef.current = true;
@@ -339,9 +350,18 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
 
     try {
       const result = await startInterview({ role, customQuestions });
+
+      // Start the recorder only after the interview is confirmed, so a failed
+      // AI start cannot leave the camera recording in the background.
+      if (cameraStreamRef.current) {
+        const recorder = new SessionRecorder();
+        if (recorder.start(cameraStreamRef.current)) recorderRef.current = recorder;
+      }
+
       appendQuestion(result.question, false);
       speak(result.question);
     } catch (caught) {
+      await stopRecorder();
       setError(`Could not start the interview: ${(caught as Error).message}`);
       phaseRef.current = 'setup';
       setPhase('setup');
@@ -363,6 +383,7 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
 
     const qa = qaRef.current;
     if (!qa.length) {
+      await stopRecorder();
       setError('Answer at least one question before ending the interview.');
       return;
     }
@@ -386,7 +407,7 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
       });
 
       const sessionId = `sess-${crypto.randomUUID()}`;
-      const recording = await (recorderRef.current?.stop() ?? Promise.resolve(null));
+      const recording = await stopRecorder();
       let mediaUrl: string | undefined;
       if (recording) {
         try {
@@ -396,7 +417,6 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
           setError('The video could not be uploaded. The session will still be saved without it.');
         }
       }
-      recorderRef.current = null;
 
       const utterances: Utterance[] = chatRef.current.map((item) => ({
         id: item.id,
@@ -441,6 +461,7 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
 
   const toggleCamera = async () => {
     if (cameraEnabled) {
+      await stopRecorder();
       cameraStreamRef.current?.getTracks().forEach((track) => track.stop());
       cameraStreamRef.current = null;
       if (videoRef.current) videoRef.current.srcObject = null;
