@@ -15,10 +15,11 @@ import type {
 } from '../src/types/index.ts';
 
 // Server-side keys: never exposed to the browser bundle.
-function isPlaceholderKey(value: string): boolean {
+export function isPlaceholderKey(value: string): boolean {
   const key = value.trim();
   if (!key) return true;
-  return /your[_\s-]*(api[_\s-]*)?key|placeholder|change[_\s-]*me|replace[_\s-]*me|^sk-or-v1-your|^dummy|^xxx+/i.test(key);
+  if (/^your[_\s-]/i.test(key)) return true;
+  return /placeholder|change[_\s-]*me|replace[_\s-]*me|^sk-or-v1-your|^dummy|^xxx+/i.test(key);
 }
 
 function readKey(name: string, prefix?: string): string {
@@ -38,7 +39,7 @@ const openRouterKey = readKey('OPENROUTER_API_KEY', 'sk-or-');
 // `openrouter/free` routes to an available free model. Pin a specific fast slug
 // with OPENROUTER_MODEL if the free router picks a slow reasoning model.
 const openRouterModel = process.env.OPENROUTER_MODEL?.trim() || 'openrouter/free';
-const withOnline = (model: string) => model.includes(':online') ? model : `${model}:online`;
+export const withOnline = (model: string) => model.includes(':online') ? model : `${model}:online`;
 const interviewGrounding = !['false', '0', 'no', 'off']
   .includes(String(process.env.INTERVIEW_WEB_GROUNDING || '').toLowerCase());
 const openRouterInterviewModel = process.env.OPENROUTER_INTERVIEW_MODEL?.trim() ||
@@ -227,7 +228,7 @@ function markSuccess(provider: AiProvider) {
   providerHealth[provider] = { cooledUntil: 0, failures: 0 };
 }
 
-function failureCooldownMs(error: unknown, grounded: boolean): number {
+export function failureCooldownMs(error: unknown, grounded: boolean): number {
   const raw = rawError(error);
   const groundingOnly = grounded &&
     /google search|grounding|web search|tool[s]? (?:are |is )?(?:not |n.t )?(?:supported|available)|free tier/i.test(raw) &&
@@ -754,7 +755,7 @@ export async function generateConversationReply(
 // variant is the recommended path for web-sourced interviews.
 const GROUNDED_CONFIG = { tools: [{ googleSearch: {} }] };
 
-function parseJsonObject<T>(text: string): T {
+export function parseJsonObject<T>(text: string): T {
   const cleaned = text.replace(/```json/gi, '').replace(/```/g, '').trim();
   const start = cleaned.indexOf('{');
   const end = cleaned.lastIndexOf('}');
@@ -797,7 +798,7 @@ function safeCount(value: unknown, fallback = 0): number {
   return Math.round(safeNumber(value, fallback, 0, 10000));
 }
 
-function sanitizeWebSources(value: unknown): WebSource[] {
+export function sanitizeWebSources(value: unknown): WebSource[] {
   const sources: WebSource[] = [];
   const seen = new Set<string>();
 

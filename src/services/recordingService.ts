@@ -28,7 +28,7 @@ export class SessionRecorder {
     return true;
   }
 
-  public stop(): Promise<Blob | null> {
+  public stop(timeoutMs = 2000): Promise<Blob | null> {
     const recorder = this.recorder;
     this.recorder = null;
 
@@ -68,7 +68,7 @@ export class SessionRecorder {
           // The recorder may already have stopped; finish still resolves.
         }
         finish(buildBlob());
-      }, 2000);
+      }, timeoutMs);
 
       try {
         recorder.stop();
