@@ -13,7 +13,7 @@ import type {
 import { API_BASE } from './api';
 import { UNAUTHORIZED_EVENT } from './auth';
 
-const REQUEST_TIMEOUT_MS = 100000;
+const REQUEST_TIMEOUT_MS = 45000;
 
 export interface EvaluationInput {
   mode: TrainingMode;

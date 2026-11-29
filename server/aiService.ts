@@ -15,30 +15,62 @@ import type {
 } from '../src/types/index.ts';
 
 // Server-side keys: never exposed to the browser bundle.
-const apiKey = process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY || '';
+function isPlaceholderKey(value: string): boolean {
+  const key = value.trim();
+  if (!key) return true;
+  return /your[_\s-]*(api[_\s-]*)?key|placeholder|change[_\s-]*me|replace[_\s-]*me|^sk-or-v1-your|^dummy|^xxx+/i.test(key);
+}
+
+function readKey(name: string, prefix?: string): string {
+  const key = process.env[name]?.trim() || '';
+  if (isPlaceholderKey(key)) return '';
+  if (prefix && !key.startsWith(prefix)) return '';
+  return key;
+}
+
+const apiKey = readKey('GEMINI_API_KEY') || readKey('VITE_GEMINI_API_KEY');
 const ai = apiKey ? new GoogleGenAI({ apiKey }) : null;
 
-const configuredOpenRouterKey = process.env.OPENROUTER_API_KEY || '';
-// OpenRouter keys start with "sk-or-". Ignore placeholders/typos so a valid
-// Gemini key can still be used as the provider.
-const openRouterKey = configuredOpenRouterKey.startsWith('sk-or-') ? configuredOpenRouterKey : '';
-// `openrouter/free` routes to an available free model instead of pinning one
-// provider pool that is frequently rate-limited. Override with OPENROUTER_MODEL.
-const openRouterModel = process.env.OPENROUTER_MODEL || 'openrouter/free';
-const openRouterInterviewModel = process.env.OPENROUTER_INTERVIEW_MODEL ||
-  (openRouterModel.includes(':online') ? openRouterModel : `${openRouterModel}:online`);
+// OpenRouter keys start with "sk-or-". Placeholders are ignored even when they
+// have the right prefix so they cannot waste a request on a doomed call.
+const openRouterKey = readKey('OPENROUTER_API_KEY', 'sk-or-');
 
-const AI_REQUEST_TIMEOUT_MS = Math.max(1000, Number(process.env.AI_REQUEST_TIMEOUT_MS) || 60000);
-const AI_TOTAL_TIMEOUT_MS = Math.max(AI_REQUEST_TIMEOUT_MS, Number(process.env.AI_TOTAL_TIMEOUT_MS) || 90000);
+// `openrouter/free` routes to an available free model. Pin a specific fast slug
+// with OPENROUTER_MODEL if the free router picks a slow reasoning model.
+const openRouterModel = process.env.OPENROUTER_MODEL?.trim() || 'openrouter/free';
+const withOnline = (model: string) => model.includes(':online') ? model : `${model}:online`;
+const interviewGrounding = !['false', '0', 'no', 'off']
+  .includes(String(process.env.INTERVIEW_WEB_GROUNDING || '').toLowerCase());
+const openRouterInterviewModel = process.env.OPENROUTER_INTERVIEW_MODEL?.trim() ||
+  (interviewGrounding ? withOnline(openRouterModel) : openRouterModel);
+const openRouterMaxTokens = Math.max(256, Number(process.env.OPENROUTER_MAX_TOKENS) || 1600);
+
+// Short defaults keep spoken turns responsive. Override for slower providers.
+const AI_REQUEST_TIMEOUT_MS = Math.max(1000, Number(process.env.AI_REQUEST_TIMEOUT_MS) || 20000);
+const AI_TOTAL_TIMEOUT_MS = Math.max(AI_REQUEST_TIMEOUT_MS, Number(process.env.AI_TOTAL_TIMEOUT_MS) || 30000);
+const AI_FAILURE_COOLDOWN_MS = Math.max(1000, Number(process.env.AI_FAILURE_COOLDOWN_MS) || 600000);
+const AI_MAX_COOLDOWN_MS = Math.max(AI_FAILURE_COOLDOWN_MS, 3600000);
 
 type AiProvider = 'gemini' | 'openrouter';
-// Gemini is preferred. If it fails (quota, model error, or unusable response),
-// the same request is retried with OpenRouter. Without a Gemini key, OpenRouter
-// becomes the primary provider.
-const activeProviders: AiProvider[] = [
+const enabledProviders: AiProvider[] = [
   ...(apiKey ? (['gemini'] as AiProvider[]) : []),
   ...(openRouterKey ? (['openrouter'] as AiProvider[]) : [])
 ];
+
+// Default order is Gemini then OpenRouter. Set AI_PROVIDER_ORDER=openrouter,gemini
+// to prefer the faster provider immediately without waiting for a cooldown.
+function resolveProviderOrder(): AiProvider[] {
+  const requested = String(process.env.AI_PROVIDER_ORDER || '')
+    .split(',')
+    .map((value) => value.trim().toLowerCase())
+    .filter((value): value is AiProvider => value === 'gemini' || value === 'openrouter');
+  return [
+    ...requested.filter((provider) => enabledProviders.includes(provider)),
+    ...enabledProviders.filter((provider) => !requested.includes(provider))
+  ];
+}
+
+const activeProviders = resolveProviderOrder();
 
 export interface EvaluationInput {
   mode: 'LIVE_COACH' | 'CONVERSATION' | 'INTERVIEW';
@@ -78,6 +110,7 @@ async function callOpenRouter(
   grounded: boolean,
   timeoutMs = AI_REQUEST_TIMEOUT_MS
 ): Promise<{ text: string; sources: WebSource[] }> {
+  const model = grounded ? openRouterInterviewModel : openRouterModel;
   const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
     method: 'POST',
     headers: {
@@ -87,9 +120,10 @@ async function callOpenRouter(
       'X-Title': 'Communication Coach'
     },
     body: JSON.stringify({
-      model: grounded ? openRouterInterviewModel : openRouterModel,
+      model,
       messages: [{ role: 'user', content: prompt }],
-      max_tokens: 2000
+      max_tokens: openRouterMaxTokens,
+      temperature: 0.2
     }),
     signal: AbortSignal.timeout(timeoutMs)
   });
@@ -100,7 +134,11 @@ async function callOpenRouter(
   }
 
   const data = await response.json() as any;
-  const text = String(data?.choices?.[0]?.message?.content || '');
+  const message = data?.choices?.[0]?.message ?? {};
+  const text = String(message.content || '');
+  if (!text.trim() && message.reasoning_content) {
+    throw new Error(`OpenRouter model ${model} returned only reasoning content`);
+  }
   const sources: WebSource[] = [];
   if (grounded) {
     const annotations: any[] = data?.choices?.[0]?.message?.annotations ?? [];
@@ -152,8 +190,12 @@ function providerLabel(provider: AiProvider): string {
   return provider === 'gemini' ? 'Gemini' : 'OpenRouter';
 }
 
+function rawError(error: unknown): string {
+  return (error as Error)?.message || String(error);
+}
+
 function friendlyProviderMessage(provider: AiProvider, error: unknown): string {
-  const raw = (error as Error)?.message || String(error);
+  const raw = rawError(error);
   const label = providerLabel(provider);
 
   if (/timeout|timed out|abort/i.test(raw)) {
@@ -171,13 +213,77 @@ function friendlyProviderMessage(provider: AiProvider, error: unknown): string {
   return raw;
 }
 
-function providerAttempts(grounded: boolean): { provider: AiProvider; grounded: boolean }[] {
-  const providers = requireProviders();
-  const attempts = providers.map((provider) => ({ provider, grounded }));
-  if (!grounded || providers.length < 2) return attempts;
+interface ProviderHealth {
+  cooledUntil: number;
+  failures: number;
+}
 
-  // If web grounding itself fails (for example, Gemini Search requires a paid
-  // tier), retry each provider without grounding so the interview still runs.
+const providerHealth: Record<AiProvider, ProviderHealth> = {
+  gemini: { cooledUntil: 0, failures: 0 },
+  openrouter: { cooledUntil: 0, failures: 0 }
+};
+
+function markSuccess(provider: AiProvider) {
+  providerHealth[provider] = { cooledUntil: 0, failures: 0 };
+}
+
+function failureCooldownMs(error: unknown, grounded: boolean): number {
+  const raw = rawError(error);
+  const groundingOnly = grounded &&
+    /google search|grounding|web search|tool[s]? (?:are |is )?(?:not |n.t )?(?:supported|available)|free tier/i.test(raw) &&
+    !/RESOURCE_EXHAUSTED|quota|429|rate.limit|api key|401|403/i.test(raw);
+  if (groundingOnly) return 0;
+  if (/RESOURCE_EXHAUSTED|quota|429|rate.limit/i.test(raw)) return AI_FAILURE_COOLDOWN_MS;
+  if (/401|403|API key|unauthorized|permission|NOT_FOUND|404|no longer available|model is unavailable/i.test(raw)) {
+    return AI_MAX_COOLDOWN_MS;
+  }
+  if (/timeout|timed out|abort|503|UNAVAILABLE|empty response|no content/i.test(raw)) {
+    return Math.min(AI_FAILURE_COOLDOWN_MS, 30000);
+  }
+  return Math.min(AI_FAILURE_COOLDOWN_MS, 60000);
+}
+
+function markFailure(
+  provider: AiProvider,
+  error: unknown,
+  grounded: boolean
+): { message: string; cooldownMs: number } {
+  const message = friendlyProviderMessage(provider, error);
+  const base = failureCooldownMs(error, grounded);
+  if (!base) return { message, cooldownMs: 0 };
+
+  const state = providerHealth[provider];
+  state.failures += 1;
+  const backoff = Math.min(AI_MAX_COOLDOWN_MS, base * 2 ** Math.min(state.failures - 1, 3));
+  state.cooledUntil = Date.now() + backoff;
+  console.warn(`[ai] ${providerLabel(provider)} disabled for ${Math.round(backoff / 1000)}s: ${message}`);
+  return { message, cooldownMs: backoff };
+}
+
+function availableProviders(): AiProvider[] {
+  const now = Date.now();
+  const ready = activeProviders.filter((provider) => providerHealth[provider].cooledUntil <= now);
+  if (ready.length) return ready;
+
+  // If every provider is cooling down, retry the one that recovers soonest so
+  // the app can come back automatically instead of failing indefinitely.
+  const soonest = [...activeProviders].sort(
+    (a, b) => providerHealth[a].cooledUntil - providerHealth[b].cooledUntil
+  )[0];
+  if (!soonest) return [];
+  providerHealth[soonest].cooledUntil = 0;
+  console.warn(`[ai] All providers cooling down; retrying ${providerLabel(soonest)} early.`);
+  return [soonest];
+}
+
+function providerAttempts(grounded: boolean): { provider: AiProvider; grounded: boolean }[] {
+  requireProviders();
+  const providers = availableProviders();
+  const attempts = providers.map((provider) => ({ provider, grounded }));
+  if (!grounded) return attempts;
+
+  // Grounding can fail independently of the provider (paid search tier, model
+  // without tools). Retry each provider without grounding before giving up.
   return [...attempts, ...providers.map((provider) => ({ provider, grounded: false }))];
 }
 
@@ -188,9 +294,11 @@ async function callProviderWith<T>(
 ): Promise<{ data: T; sources: WebSource[]; provider: AiProvider; grounded: boolean }> {
   const attempts = providerAttempts(grounded);
   const failures: string[] = [];
+  const skipped = new Set<AiProvider>();
   const deadline = Date.now() + AI_TOTAL_TIMEOUT_MS;
 
   for (const attempt of attempts) {
+    if (skipped.has(attempt.provider)) continue;
     const label = providerLabel(attempt.provider);
     const remaining = deadline - Date.now();
     if (remaining <= 0) {
@@ -205,6 +313,7 @@ async function callProviderWith<T>(
       );
       if (!result.text.trim()) throw new Error(`${label} returned an empty response`);
       const data = parse(result.text);
+      markSuccess(attempt.provider);
       return {
         data,
         sources: sanitizeWebSources(result.sources),
@@ -212,9 +321,10 @@ async function callProviderWith<T>(
         grounded: attempt.grounded
       };
     } catch (error) {
-      const message = friendlyProviderMessage(attempt.provider, error);
+      const { message, cooldownMs } = markFailure(attempt.provider, error, attempt.grounded);
       failures.push(`${label}${attempt.grounded ? ' (web-grounded)' : ''}: ${message}`);
-      if (attempts.length > 1) console.warn(`[ai] ${message} Trying next provider.`);
+      if (cooldownMs > 0) skipped.add(attempt.provider);
+      if (attempts.length > 1) console.warn(`[ai] ${message} Trying next attempt.`);
     }
   }
 
@@ -880,7 +990,7 @@ export async function generateInterviewStart(input: {
     'Return ONLY a raw JSON object: {"question":"the single question"}'
   ].join('\n');
 
-  const { data: parsed, sources } = await callProviderJson<unknown>(prompt, true);
+  const { data: parsed, sources } = await callProviderJson<unknown>(prompt, interviewGrounding);
   return { question: normalizeInterviewQuestion(parsed), sources: sanitizeWebSources(sources) };
 }
 
@@ -909,7 +1019,9 @@ export async function generateInterviewTurn(input: InterviewTurnInput): Promise<
     input.isFollowUp
       ? 'This answer was for a follow-up question. Do NOT ask another follow-up.'
       : 'If the answer has a clear gap, ask ONE short follow-up that probes it. Otherwise leave followUp empty.',
-    'Use current web-grounded interview standards for this role. Be accurate and fair.',
+    interviewGrounding
+      ? 'Use current web-grounded interview standards for this role. Be accurate and fair.'
+      : 'Use current interview standards for this role. Be accurate and fair.',
     'Return ONLY a raw JSON object with this exact shape:',
     JSON.stringify({
       feedback: '2-3 sentences: what was good and what was missing or wrong',
@@ -922,6 +1034,6 @@ export async function generateInterviewTurn(input: InterviewTurnInput): Promise<
     'Do not include markdown or commentary outside the JSON.'
   ].join('\n');
 
-  const { data: parsed, sources } = await callProviderJson<unknown>(prompt, true);
+  const { data: parsed, sources } = await callProviderJson<unknown>(prompt, interviewGrounding);
   return normalizeInterviewTurn(parsed, sources);
 }
