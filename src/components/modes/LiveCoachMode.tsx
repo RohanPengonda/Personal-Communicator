@@ -4,7 +4,7 @@ import { SpeechTracker } from '../../services/speechService';
 import { evaluateSession } from '../../services/aiCoachService';
 import { SessionRecorder } from '../../services/recordingService';
 import { api } from '../../services/api';
-import { Video, Mic, Square, Sparkles, Activity, AlertCircle, Eye } from 'lucide-react';
+import { Video, VideoOff, Mic, Square, Sparkles, Activity, AlertCircle, Eye } from 'lucide-react';
 
 interface LiveCoachModeProps {
   onSessionComplete: (session: Session) => void;
@@ -24,6 +24,7 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
   const [timerSeconds, setTimerSeconds] = useState(0);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [cameraActive, setCameraActive] = useState(false);
+  const [cameraBusy, setCameraBusy] = useState(false);
   const [noSpeech, setNoSpeech] = useState(false);
   const [warning, setWarning] = useState('');
 
@@ -64,39 +65,74 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
     }
   }, []);
 
-  // Initialize Camera MediaStream
-  useEffect(() => {
-    const video = videoRef.current;
-    let cancelled = false;
+  const releaseStream = useCallback(() => {
+    const stream = streamRef.current;
+    streamRef.current = null;
+    stream?.getTracks().forEach((track) => track.stop());
+    if (videoRef.current) videoRef.current.srcObject = null;
+  }, []);
 
-    async function setupCamera() {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
-        if (cancelled) {
-          stream.getTracks().forEach((track) => track.stop());
-          return;
-        }
-        streamRef.current = stream;
-        if (video) {
-          video.srcObject = stream;
-        }
-        setCameraActive(true);
-      } catch (err) {
-        if (!cancelled) console.warn('Camera access denied or unavailable:', err);
-      }
+  // No media is requested on mount. The microphone starts only when a session
+  // begins, and the camera is a separate opt-in toggle.
+  useEffect(() => () => {
+    stopTimer();
+    void stopTracker();
+    void stopRecorder();
+    releaseStream();
+  }, [releaseStream, stopRecorder, stopTimer, stopTracker]);
+
+  const toggleCamera = async () => {
+    if (cameraBusy || isRecording) return;
+
+    if (cameraActive) {
+      releaseStream();
+      setCameraActive(false);
+      return;
     }
-    void setupCamera();
 
-    return () => {
-      cancelled = true;
-      stopTimer();
-      void stopTracker();
-      void stopRecorder();
-      streamRef.current?.getTracks().forEach((track) => track.stop());
-      streamRef.current = null;
-      if (video) video.srcObject = null;
-    };
-  }, [stopRecorder, stopTimer, stopTracker]);
+    setCameraBusy(true);
+    setWarning('');
+    releaseStream();
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+      if (!videoRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      streamRef.current = stream;
+      videoRef.current.srcObject = stream;
+      setCameraActive(true);
+    } catch (error) {
+      console.warn('Camera access denied or unavailable:', error);
+      setCameraActive(false);
+      setWarning('Camera could not be started. You can still practice with microphone only.');
+    } finally {
+      setCameraBusy(false);
+    }
+  };
+
+  const ensureAudioStream = async (): Promise<MediaStream | null> => {
+    const current = streamRef.current;
+    const hasLiveAudio = current?.getAudioTracks().some((track) => track.readyState === 'live');
+    const hasLiveVideo = current?.getVideoTracks().some((track) => track.readyState === 'live');
+    if (current && hasLiveAudio && (!cameraActive || hasLiveVideo)) return current;
+
+    if (cameraActive && !hasLiveVideo) setCameraActive(false);
+    releaseStream();
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (!videoRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return null;
+      }
+      streamRef.current = stream;
+      return stream;
+    } catch (error) {
+      console.warn('Microphone access denied or unavailable:', error);
+      setWarning('Microphone could not be started. Check browser permissions and try again.');
+      return null;
+    }
+  };
 
   const handleStartRecording = async () => {
     setTranscript('');
@@ -109,10 +145,14 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
     wordTimingsRef.current = [];
     setIsRecording(true);
 
-    if (streamRef.current) {
-      const recorder = new SessionRecorder();
-      if (recorder.start(streamRef.current)) recorderRef.current = recorder;
+    const stream = await ensureAudioStream();
+    if (!stream) {
+      setIsRecording(false);
+      return;
     }
+
+    const recorder = new SessionRecorder();
+    if (recorder.start(stream)) recorderRef.current = recorder;
 
     const tracker = new SpeechTracker({
       onTranscriptUpdate: (full, interim) => {
@@ -132,11 +172,12 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
     speechTrackerRef.current = tracker;
 
     try {
-      await tracker.start(streamRef.current ?? undefined);
+      await tracker.start(stream);
     } catch (error) {
       console.warn('Speech recognition start failed:', error);
       await stopTracker();
       await stopRecorder();
+      if (!cameraActive) releaseStream();
       setIsRecording(false);
       setWarning('Microphone could not be started. Check browser permissions and try again.');
       return;
@@ -153,6 +194,8 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
     stopTimer();
     await stopTracker();
     const recording = await stopRecorder();
+    const keepStream = !!streamRef.current?.getVideoTracks().length;
+    if (!keepStream) releaseStream();
     const sessionId = `sess-${crypto.randomUUID()}`;
 
     const finalTranscript = (transcript + ' ' + interimText).trim();
@@ -234,7 +277,7 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
         <div>
           <p className="eyebrow">Live Coach</p>
           <h1>Speak with clarity</h1>
-          <p>Use your camera and microphone while the coach measures pace and clarity.</p>
+          <p>Use your microphone for coaching. Camera is optional and off by default.</p>
         </div>
         <div className="timer-card">
           <span className={isRecording ? 'live-dot is-live' : 'live-dot'} />
@@ -243,20 +286,22 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
       </header>
 
       <div className="live-grid">
-        <div className="camera-card">
+        <div className={cameraActive ? 'camera-card' : 'camera-card camera-off'}>
           <video ref={videoRef} autoPlay playsInline muted />
           {!cameraActive && (
             <div className="camera-empty">
-              <Video className="w-8 h-8" />
-              <strong>Camera not available</strong>
-              <span>Allow camera and microphone access to begin.</span>
+              <VideoOff className="w-8 h-8" />
+              <strong>Camera off</strong>
+              <span>Voice practice works without it. Turn it on only if you want a video recording.</span>
             </div>
           )}
           {isRecording && (
             <div className="live-metrics">
               <span><Activity className="w-4 h-4" /> {paceWpm || 140} WPM</span>
               {fillerCount > 0 && <span><AlertCircle className="w-4 h-4" /> {fillerCount} fillers</span>}
-              <span><Eye className="w-4 h-4" /> Lens</span>
+              <span>{cameraActive ? <Eye className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
+                {cameraActive ? ' Camera' : ' Audio only'}
+              </span>
             </div>
           )}
         </div>
@@ -277,6 +322,16 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
               <p>{transcript} <mark>{interimText}</mark></p>
             </div>
           </div>
+          <button
+            onClick={() => void toggleCamera()}
+            disabled={isRecording || cameraBusy}
+            aria-pressed={cameraActive}
+            className="secondary-button camera-toggle"
+            title={cameraActive ? 'Turn camera off' : 'Turn camera on'}
+          >
+            {cameraActive ? <Video className="w-4 h-4" /> : <VideoOff className="w-4 h-4" />}
+            {cameraBusy ? 'Enabling camera…' : `Camera ${cameraActive ? 'on' : 'off'}`}
+          </button>
           {!isRecording ? (
             <button onClick={handleStartRecording} disabled={isAnalyzing} className="primary-action">
               <Mic className="w-5 h-5" /> Start session
@@ -288,13 +343,13 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
           )}
           {isAnalyzing && <p className="analyzing"><Sparkles className="w-4 h-4" /> Analyzing</p>}
           {noSpeech && (
-            <div className="no-speech">
+            <div className="no-speech" role="status">
               <AlertCircle className="w-4 h-4" />
               <span>No speech detected. Nothing was analyzed — press start to try again.</span>
             </div>
           )}
           {warning && (
-            <div className="no-speech">
+            <div className="no-speech" role="status">
               <AlertCircle className="w-4 h-4" />
               <span>{warning}</span>
             </div>

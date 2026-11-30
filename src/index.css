@@ -571,6 +571,14 @@ body {
   padding: 22px;
 }
 
+.camera-toggle {
+  width: 100%;
+  justify-content: center;
+  margin-bottom: 10px;
+}
+
+.camera-toggle:disabled { opacity: 0.6; cursor: default; }
+
 .volume-row {
   display: flex;
   justify-content: space-between;
