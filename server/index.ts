@@ -12,6 +12,12 @@ import {
   generateInterviewStart,
   generateInterviewTurn
 } from './aiService.ts';
+import type {
+  EvaluationSource,
+  ProgressStats,
+  SessionDelta,
+  TrainingMode
+} from '../src/types/index.ts';
 
 const app = express();
 const PORT = Number(process.env.PORT || 3001);
@@ -258,6 +264,45 @@ app.get('/api/storage', async (_req, res) => {
   }
 });
 
+const STAT_METRIC_KEYS = ['clarity', 'confidence', 'engagement', 'structure', 'conciseness', 'storytelling'] as const;
+const STAT_SOURCES = [
+  { key: 'AI', sql: "evaluation_source = 'AI'" },
+  { key: 'MOCK', sql: "evaluation_source = 'MOCK'" },
+  { key: 'UNKNOWN', sql: "(evaluation_source IS NULL OR evaluation_source NOT IN ('AI', 'MOCK'))" }
+] as const;
+
+function normalizeSource(value: unknown): EvaluationSource | undefined {
+  return value === 'AI' || value === 'MOCK' ? value : undefined;
+}
+
+function parseStoredJson<T>(value: unknown, fallback: T): T {
+  if (value === null || value === undefined || value === '') return fallback;
+  try {
+    return JSON.parse(String(value)) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function sanitizeDeltas(value: unknown): SessionDelta | undefined {
+  const parsed = parseStoredJson<Record<string, unknown>>(value, {});
+  if (!parsed || typeof parsed !== 'object') return undefined;
+
+  const pick = (key: keyof SessionDelta): number | null => {
+    const raw = parsed[key];
+    return typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
+  };
+  const deltas: SessionDelta = {
+    overallChangePct: pick('overallChangePct'),
+    hookStrengthChangePct: pick('hookStrengthChangePct'),
+    clarityChangePct: pick('clarityChangePct'),
+    fillerReductionPct: pick('fillerReductionPct'),
+    emotionalDetailChangePct: pick('emotionalDetailChangePct'),
+    endingImpactChangePct: pick('endingImpactChangePct')
+  };
+  return Object.values(deltas).some((entry) => entry !== null) ? deltas : undefined;
+}
+
 function mapSession(row: any) {
   return {
     id: row.id,
@@ -339,10 +384,18 @@ app.get('/api/sessions', async (req, res) => {
 app.get('/api/sessions/latest', async (_req, res) => {
   try {
     const database = await getDb();
-    const rows = await database.all('SELECT * FROM sessions ORDER BY timestamp DESC');
+    // One row per mode, newest first, without loading the whole history.
+    const rows = await database.all(`
+      SELECT * FROM (
+        SELECT s.*, ROW_NUMBER() OVER (
+          PARTITION BY s.mode ORDER BY s.timestamp DESC, s.rowid DESC
+        ) AS rn
+        FROM sessions s
+      ) WHERE rn = 1
+    `);
     const latest: Record<string, any> = {};
     rows.forEach((row: any) => {
-      if (!latest[row.mode]) latest[row.mode] = mapSession(row);
+      latest[row.mode] = mapSession(row);
     });
     res.json(latest);
   } catch (error) {
@@ -353,57 +406,129 @@ app.get('/api/sessions/latest', async (_req, res) => {
 app.get('/api/sessions/stats', async (_req, res) => {
   try {
     const database = await getDb();
-    const rows = await database.all('SELECT * FROM sessions ORDER BY timestamp ASC');
-    const scores = rows.map((row: any) => Number(row.score));
-    const newest = scores.length ? new Date(rows[rows.length - 1].timestamp).getTime() : 0;
-    const weekAgo = newest - 7 * 24 * 60 * 60 * 1000;
-    const metricKeys = ['clarity', 'confidence', 'engagement', 'structure', 'conciseness', 'storytelling'];
+    const summaryColumns = [
+      'COUNT(*) AS total',
+      'AVG(score) AS average',
+      'MAX(score) AS best',
+      ...STAT_SOURCES.filter((source) => source.key !== 'UNKNOWN').flatMap((source) => {
+        const prefix = source.key.toLowerCase();
+        return [
+          `SUM(CASE WHEN ${source.sql} THEN 1 ELSE 0 END) AS ${prefix}_count`,
+          `AVG(CASE WHEN ${source.sql} THEN score END) AS ${prefix}_average`,
+          `MAX(CASE WHEN ${source.sql} THEN score END) AS ${prefix}_best`
+        ];
+      }),
+      `SUM(CASE WHEN ${STAT_SOURCES[2].sql} THEN 1 ELSE 0 END) AS unlabeled_count`
+    ];
+    const summaryRow: any = await database.get(
+      `SELECT ${summaryColumns.join(', ')} FROM sessions`
+    );
+
+    // "Last 7 days" is a rolling window ending now, not ending at the newest
+    // saved session. Old archives no longer make the number look current.
+    const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+    const recentRow: any = await database.get(
+      'SELECT COUNT(*) AS count FROM sessions WHERE timestamp >= ?',
+      [weekAgo]
+    );
+
+    const trendRows = await database.all(`
+      SELECT id, timestamp, score, evaluation_source AS source
+      FROM sessions ORDER BY timestamp DESC, rowid DESC LIMIT 12
+    `);
+    const trend = trendRows.reverse().map((row: any) => {
+      const source = normalizeSource(row.source);
+      return {
+        id: row.id,
+        timestamp: row.timestamp,
+        score: Number(row.score),
+        ...(source ? { source } : {})
+      };
+    });
+
+    const averageColumns = [
+      ...STAT_METRIC_KEYS.map((key) =>
+        `AVG(CASE WHEN json_valid(metrics_json) THEN CAST(COALESCE(json_extract(metrics_json, '$.${key}'), 0) AS REAL) END) AS all_${key}`
+      ),
+      ...STAT_METRIC_KEYS.flatMap((key) => STAT_SOURCES.map((source) => {
+        const prefix = source.key.toLowerCase();
+        return `AVG(CASE WHEN ${source.sql} AND json_valid(metrics_json) THEN CAST(COALESCE(json_extract(metrics_json, '$.${key}'), 0) AS REAL) END) AS ${prefix}_${key}`;
+      }))
+    ];
+    const averageRow: any = await database.get(
+      `SELECT ${averageColumns.join(', ')} FROM sessions`
+    );
     const averages: Record<string, number> = {};
-    metricKeys.forEach((key) => {
-      const values = rows.map((row: any) => Number(JSON.parse(row.metrics_json)[key] || 0));
-      averages[key] = values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : 0;
+    const averagesBySource = { AI: {}, MOCK: {} } as Record<EvaluationSource, Record<string, number>>;
+    STAT_METRIC_KEYS.forEach((key) => {
+      averages[key] = Number(averageRow[`all_${key}`] || 0);
+      STAT_SOURCES.forEach((source) => {
+        if (source.key === 'UNKNOWN') return;
+        averagesBySource[source.key][key] = Number(averageRow[`${source.key.toLowerCase()}_${key}`] || 0);
+      });
     });
 
-    const byMode: Record<string, any[]> = {};
-    rows.forEach((row: any) => {
-      (byMode[row.mode] ??= []).push(row);
-    });
-    const comparisons: any[] = [];
-    Object.values(byMode).forEach((list) => {
-      const ordered = list.slice().sort(
-        (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
-      );
-      for (let index = 0; index < Math.min(3, ordered.length - 1); index += 1) {
-        const current = ordered[index];
-        const previous = ordered[index + 1];
-        const change = current.score - previous.score;
-        comparisons.push({
-          id: current.id,
-          mode: current.mode,
-          timestamp: current.timestamp,
-          previousScore: previous.score,
-          score: current.score,
-          changePct: previous.score ? Math.round((change / previous.score) * 100) : 0,
-          deltas: current.deltas_json ? JSON.parse(current.deltas_json) : undefined
-        });
-      }
+    // LAG partitions by source as well as mode, so AI feedback is never
+    // compared against the local mock evaluator's scores.
+    const comparisonRows = await database.all(`
+      SELECT id, mode, timestamp, score, previous_score, deltas_json,
+             evaluation_source AS source, sort_rowid
+      FROM (
+        SELECT id, mode, timestamp, score, deltas_json, evaluation_source,
+               rowid AS sort_rowid,
+               LAG(score) OVER (
+                 PARTITION BY mode, COALESCE(evaluation_source, 'UNKNOWN')
+                 ORDER BY timestamp ASC, rowid ASC
+               ) AS previous_score
+        FROM sessions
+      )
+      WHERE previous_score IS NOT NULL
+      ORDER BY timestamp DESC, sort_rowid DESC
+      LIMIT 6
+    `);
+    const comparisons = comparisonRows.map((row: any) => {
+      const source = normalizeSource(row.source);
+      const score = Number(row.score);
+      const previousScore = Number(row.previous_score);
+      const deltas = sanitizeDeltas(row.deltas_json);
+      return {
+        id: row.id,
+        mode: row.mode as TrainingMode,
+        timestamp: row.timestamp,
+        previousScore,
+        score,
+        changePct: previousScore > 0 ? Math.round(((score - previousScore) / previousScore) * 100) : null,
+        ...(source ? { source } : {}),
+        ...(deltas ? { deltas } : {})
+      };
     });
 
-    res.json({
+    const stats: ProgressStats = {
       summary: {
-        total: rows.length,
-        average: scores.length ? scores.reduce((sum, score) => sum + score, 0) / scores.length : 0,
-        best: scores.length ? Math.max(...scores) : 0,
-        recent: newest ? rows.filter((row: any) => new Date(row.timestamp).getTime() >= weekAgo).length : 0
+        total: Number(summaryRow.total || 0),
+        average: Number(summaryRow.average || 0),
+        best: Number(summaryRow.best || 0),
+        recent: Number(recentRow.count || 0),
+        bySource: {
+          AI: {
+            count: Number(summaryRow.ai_count || 0),
+            average: Number(summaryRow.ai_average || 0),
+            best: Number(summaryRow.ai_best || 0)
+          },
+          MOCK: {
+            count: Number(summaryRow.mock_count || 0),
+            average: Number(summaryRow.mock_average || 0),
+            best: Number(summaryRow.mock_best || 0)
+          }
+        },
+        unlabeled: Number(summaryRow.unlabeled_count || 0)
       },
-      trend: rows.slice(-12).map((row: any) => ({
-        id: row.id, timestamp: row.timestamp, score: row.score
-      })),
+      trend,
       averages,
-      comparisons: comparisons
-        .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
-        .slice(0, 6)
-    });
+      averagesBySource,
+      comparisons
+    };
+    res.json(stats);
   } catch (error) {
     res.status(500).json({ error: (error as Error).message });
   }

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  calculateDeltas,
   failureCooldownMs,
   isPlaceholderKey,
   parseJsonObject,
@@ -55,4 +56,36 @@ test('web sources are validated, deduplicated, titled, and capped', () => {
   assert.equal(sources[1].title, 'news.example.org');
   assert.equal(new Set(sources.map((source) => source.uri)).size, 6);
   assert.ok(sources.every((source) => /^https?:\/\//.test(source.uri)));
+});
+
+test('deltas report no baseline instead of fabricating improvement', () => {
+  const previous = {
+    metrics: {
+      overall: 0,
+      engagement: 0,
+      clarity: 0,
+      storytelling: 0,
+      confidence: 0,
+      fillerWordsCount: 0
+    }
+  } as any;
+  const current = {
+    metrics: {
+      overall: 7,
+      engagement: 8,
+      clarity: 6,
+      storytelling: 5,
+      confidence: 9,
+      fillerWordsCount: 2
+    }
+  } as any;
+
+  const deltas = calculateDeltas(current, previous);
+
+  assert.equal(deltas.overallChangePct, null);
+  assert.equal(deltas.hookStrengthChangePct, null);
+  assert.equal(deltas.clarityChangePct, null);
+  assert.equal(deltas.fillerReductionPct, null);
+  assert.equal(deltas.emotionalDetailChangePct, null);
+  assert.equal(deltas.endingImpactChangePct, null);
 });

@@ -46,7 +46,48 @@ async function stopChild(child: ChildProcess) {
   });
 }
 
-test('server enforces the CORS allowlist and signed-cookie authentication', async (t) => {
+function sessionFixture(
+  id: string,
+  timestamp: string,
+  score: number,
+  evaluationSource: 'AI' | 'MOCK'
+) {
+  const metrics = {
+    overall: score,
+    storytelling: score,
+    clarity: score,
+    engagement: score,
+    confidence: score,
+    wit: score,
+    spontaneity: score,
+    conciseness: score,
+    structure: score,
+    audienceAdaptation: score,
+    explanationQuality: score,
+    fillerWordsCount: 0,
+    speakingPaceWPM: 120,
+    responseRelevance: score
+  };
+  return {
+    id,
+    timestamp,
+    mode: 'LIVE_COACH',
+    modeLabel: 'Live Coach',
+    durationSeconds: 60,
+    contextPrompt: 'test prompt',
+    transcript: 'test transcript',
+    score,
+    utterances: [],
+    metrics,
+    replays: [],
+    whyCoaching: [],
+    attemptNumber: 1,
+    oneThingToPractice: 'test practice',
+    evaluationSource
+  };
+}
+
+test('server enforces auth/CORS and reports honest progress stats', async (t) => {
   const cwd = await mkdtemp(join(tmpdir(), 'cc-server-test-'));
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
@@ -113,4 +154,47 @@ test('server enforces the CORS allowlist and signed-cookie authentication', asyn
   const cookie = setCookie.split(';')[0];
   const unlocked = await fetch(`${base}/api/sessions`, { headers: { Cookie: cookie } });
   assert.equal(unlocked.status, 200);
+
+  const day = 24 * 60 * 60 * 1000;
+  const sessions = [
+    sessionFixture('old-ai', new Date(Date.now() - 10 * day).toISOString(), 4, 'AI'),
+    sessionFixture('zero-ai', new Date(Date.now() - 6 * day).toISOString(), 0, 'AI'),
+    sessionFixture('after-zero-ai', new Date(Date.now() - 5 * day).toISOString(), 5, 'AI'),
+    sessionFixture('recent-ai', new Date(Date.now() - 2 * day).toISOString(), 6, 'AI'),
+    sessionFixture('recent-mock', new Date(Date.now() - 1 * day).toISOString(), 10, 'MOCK')
+  ];
+  for (const session of sessions) {
+    const saved = await fetch(`${base}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify(session)
+    });
+    assert.equal(saved.status, 200);
+  }
+
+  const statsResponse = await fetch(`${base}/api/sessions/stats`, { headers: { Cookie: cookie } });
+  assert.equal(statsResponse.status, 200);
+  const stats = await statsResponse.json();
+
+  assert.equal(stats.summary.total, 5);
+  assert.equal(stats.summary.recent, 4);
+  assert.equal(stats.summary.bySource.AI.count, 4);
+  assert.equal(stats.summary.bySource.MOCK.count, 1);
+  assert.ok(stats.averagesBySource.AI.clarity > 0);
+  assert.ok(stats.averagesBySource.MOCK.clarity > 0);
+
+  // AI and mock scores are never paired with each other.
+  assert.equal(stats.comparisons.length, 3);
+  assert.equal(stats.comparisons[0].id, 'recent-ai');
+  assert.equal(stats.comparisons[0].source, 'AI');
+  assert.equal(stats.comparisons[0].changePct, 20);
+  assert.equal(stats.comparisons[1].id, 'after-zero-ai');
+  assert.equal(stats.comparisons[1].changePct, null);
+  assert.equal(stats.comparisons[2].id, 'zero-ai');
+  assert.equal(stats.comparisons[2].changePct, -100);
+
+  const latestResponse = await fetch(`${base}/api/sessions/latest`, { headers: { Cookie: cookie } });
+  assert.equal(latestResponse.status, 200);
+  const latest = await latestResponse.json();
+  assert.equal(latest.LIVE_COACH.id, 'recent-mock');
 });

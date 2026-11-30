@@ -694,11 +694,11 @@ function generateIntelligentMockEvaluation(input: EvaluationInput): EvaluationRe
   return result;
 }
 
-function calculateDeltas(current: EvaluationResult, previous: Session): SessionDelta {
+export function calculateDeltas(current: EvaluationResult, previous: Session): SessionDelta {
   const prevMetrics = previous.metrics;
   const currMetrics = current.metrics;
-  const calcPct = (curr: number, prev: number) => {
-    if (!prev) return 15;
+  const calcPct = (curr: number, prev: number): number | null => {
+    if (!Number.isFinite(prev) || prev <= 0) return null;
     return Math.round(((curr - prev) / prev) * 100);
   };
 
@@ -708,7 +708,7 @@ function calculateDeltas(current: EvaluationResult, previous: Session): SessionD
     clarityChangePct: calcPct(currMetrics.clarity, prevMetrics.clarity),
     fillerReductionPct: prevMetrics.fillerWordsCount > 0
       ? Math.round(((prevMetrics.fillerWordsCount - currMetrics.fillerWordsCount) / prevMetrics.fillerWordsCount) * 100)
-      : 25,
+      : null,
     emotionalDetailChangePct: calcPct(currMetrics.storytelling, prevMetrics.storytelling),
     endingImpactChangePct: calcPct(currMetrics.confidence, prevMetrics.confidence)
   };

@@ -1,4 +1,5 @@
 export type TrainingMode = 'LIVE_COACH' | 'CONVERSATION' | 'INTERVIEW';
+export type EvaluationSource = 'AI' | 'MOCK';
 
 export type MarkerType =
   | 'STRONG_OPENING'
@@ -45,17 +46,32 @@ export interface SessionPage {
   pageCount: number;
 }
 
+export interface SourceSummary {
+  count: number;
+  average: number;
+  best: number;
+}
+
 export interface ProgressStats {
-  summary: { total: number; average: number; best: number; recent: number };
-  trend: { id: string; timestamp: string; score: number }[];
+  summary: {
+    total: number;
+    average: number;
+    best: number;
+    recent: number;
+    bySource: Record<EvaluationSource, SourceSummary>;
+    unlabeled: number;
+  };
+  trend: { id: string; timestamp: string; score: number; source?: EvaluationSource }[];
   averages: Record<string, number>;
+  averagesBySource: Record<EvaluationSource, Record<string, number>>;
   comparisons: {
     id: string;
     mode: TrainingMode;
     timestamp: string;
     previousScore: number;
     score: number;
-    changePct: number;
+    changePct: number | null;
+    source?: EvaluationSource;
     deltas?: SessionDelta;
   }[];
 }
@@ -97,13 +113,15 @@ export interface Utterance {
   };
 }
 
+// Percentages are null when there is no meaningful baseline (for example, a
+// previous score of zero). The UI shows "no baseline" instead of inventing one.
 export interface SessionDelta {
-  overallChangePct: number;
-  hookStrengthChangePct: number;
-  clarityChangePct: number;
-  fillerReductionPct: number;
-  emotionalDetailChangePct: number;
-  endingImpactChangePct: number;
+  overallChangePct: number | null;
+  hookStrengthChangePct: number | null;
+  clarityChangePct: number | null;
+  fillerReductionPct: number | null;
+  emotionalDetailChangePct: number | null;
+  endingImpactChangePct: number | null;
 }
 
 export interface WebSource {
@@ -167,7 +185,7 @@ export interface Session {
   deltas?: SessionDelta;
   oneThingToPractice: string;
   mediaUrl?: string;
-  evaluationSource?: 'AI' | 'MOCK';
+  evaluationSource?: EvaluationSource;
   wordTimings?: WordTiming[];
   interviewQa?: InterviewQa[];
 }

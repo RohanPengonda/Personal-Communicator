@@ -16,10 +16,19 @@ export const API_BASE =
   (import.meta.env.DEV ? 'http://localhost:3001/api' : '/api');
 
 const EMPTY_PAGE: SessionPage = { items: [], total: 0, page: 1, pageSize: 10, pageCount: 1 };
+const emptyBySource = () => ({ AI: { count: 0, average: 0, best: 0 }, MOCK: { count: 0, average: 0, best: 0 } });
 const EMPTY_STATS: ProgressStats = {
-  summary: { total: 0, average: 0, best: 0, recent: 0 },
+  summary: {
+    total: 0,
+    average: 0,
+    best: 0,
+    recent: 0,
+    bySource: emptyBySource(),
+    unlabeled: 0
+  },
   trend: [],
   averages: {},
+  averagesBySource: { AI: {}, MOCK: {} },
   comparisons: []
 };
 

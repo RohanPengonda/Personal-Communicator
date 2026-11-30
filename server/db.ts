@@ -65,4 +65,14 @@ export async function initDatabase() {
     );
   `);
 
+  // Progress and History queries filter/sort by these columns. Without them,
+  // every stats request degrades into a full table scan as history grows.
+  await db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_sessions_timestamp ON sessions(timestamp DESC);
+    CREATE INDEX IF NOT EXISTS idx_sessions_mode_timestamp ON sessions(mode, timestamp DESC);
+    CREATE INDEX IF NOT EXISTS idx_sessions_score ON sessions(score DESC);
+    CREATE INDEX IF NOT EXISTS idx_sessions_source_mode_timestamp
+      ON sessions(evaluation_source, mode, timestamp DESC);
+  `);
+
 }
