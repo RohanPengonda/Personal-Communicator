@@ -197,4 +197,60 @@ test('server enforces auth/CORS and reports honest progress stats', async (t) =>
   assert.equal(latestResponse.status, 200);
   const latest = await latestResponse.json();
   assert.equal(latest.LIVE_COACH.id, 'recent-mock');
+
+  const invalidSession = await fetch(`${base}/api/sessions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ id: 'bad id', timestamp: 'not-a-date', mode: 'NOPE' })
+  });
+  assert.equal(invalidSession.status, 400);
+
+  const malformedJson = await fetch(`${base}/api/sessions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: '{oops'
+  });
+  assert.equal(malformedJson.status, 400);
+
+  const invalidConversation = await fetch(`${base}/api/conversations`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ id: 'bad id', title: '', updatedAt: 'bad', utterances: 'nope' })
+  });
+  assert.equal(invalidConversation.status, 400);
+
+  const invalidDelete = await fetch(`${base}/api/conversations/bad%25id`, {
+    method: 'DELETE',
+    headers: { Cookie: cookie }
+  });
+  assert.equal(invalidDelete.status, 400);
+
+  const extraSessions = [
+    {
+      ...sessionFixture('wildcard-session', new Date().toISOString(), 7, 'MOCK'),
+      transcript: '100% complete_week'
+    },
+    {
+      ...sessionFixture('large-session', new Date().toISOString(), 7, 'MOCK'),
+      transcript: 'x'.repeat(150_000)
+    }
+  ];
+  for (const session of extraSessions) {
+    const saved = await fetch(`${base}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify(session)
+    });
+    assert.equal(saved.status, 200);
+  }
+
+  for (const term of ['%25', '_']) {
+    const searchResponse = await fetch(`${base}/api/sessions?search=${term}`, {
+      headers: { Cookie: cookie }
+    });
+    assert.equal(searchResponse.status, 200);
+    const searchResult = await searchResponse.json();
+    assert.equal(searchResult.total, 1);
+    assert.equal(searchResult.items[0].id, 'wildcard-session');
+  }
 });

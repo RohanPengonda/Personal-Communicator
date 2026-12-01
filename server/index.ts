@@ -1,5 +1,5 @@
 import './env.ts';
-import express, { type Request } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import cors from 'cors';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import path from 'path';
@@ -18,6 +18,13 @@ import type {
   SessionDelta,
   TrainingMode
 } from '../src/types/index.ts';
+import {
+  escapeLike,
+  isValidId,
+  validateConversationPayload,
+  validateSessionPayload,
+  ValidationError
+} from './validation.ts';
 
 const app = express();
 const PORT = Number(process.env.PORT || 3001);
@@ -41,7 +48,9 @@ app.use(cors({
   origin: (origin, callback) => callback(null, !origin || allowedOrigins.has(origin)),
   credentials: true
 }));
-app.use(express.json());
+// 2 MB covers long spoken transcripts and full interview Q&A payloads while
+// still bounding memory use. Recording uploads use a separate raw-body route.
+app.use(express.json({ limit: '2mb' }));
 
 // Optional single-user gate. The browser never stores or sends the raw
 // passcode: a successful login sets an HttpOnly, SameSite cookie signed by the
@@ -348,8 +357,10 @@ app.get('/api/sessions', async (req, res) => {
     const params: any[] = [];
     if (mode) { clauses.push('mode = ?'); params.push(mode); }
     if (search) {
-      const like = `%${search.toLowerCase()}%`;
-      clauses.push('(LOWER(transcript) LIKE ? OR LOWER(mode_label) LIKE ? OR LOWER(context_prompt) LIKE ?)');
+      // Escape user-supplied LIKE wildcards so "%" and "_" are searched as
+      // literal characters instead of matching every row.
+      const like = `%${escapeLike(search.toLowerCase())}%`;
+      clauses.push(`(LOWER(transcript) LIKE ? ESCAPE '\\' OR LOWER(mode_label) LIKE ? ESCAPE '\\' OR LOWER(context_prompt) LIKE ? ESCAPE '\\')`);
       params.push(like, like, like);
     }
     if (Number.isFinite(scoreMin)) { clauses.push('score >= ?'); params.push(scoreMin); }
@@ -555,7 +566,7 @@ app.get('/api/sessions/:id', async (req, res) => {
 
 app.post('/api/sessions', async (req, res) => {
   try {
-    const session = req.body;
+    const session = validateSessionPayload(req.body);
     const database = await getDb();
     await database.run(`
       INSERT INTO sessions (
@@ -589,6 +600,10 @@ app.post('/api/sessions', async (req, res) => {
     ]);
     res.json({ success: true, id: session.id });
   } catch (error) {
+    if (error instanceof ValidationError) {
+      res.status(400).json({ error: error.message });
+      return;
+    }
     res.status(500).json({ error: (error as Error).message });
   }
 });
@@ -706,7 +721,7 @@ app.get('/api/conversations', async (_req, res) => {
 
 app.post('/api/conversations', async (req, res) => {
   try {
-    const conversation = req.body;
+    const conversation = validateConversationPayload(req.body);
     const database = await getDb();
     await database.run(`
       INSERT INTO conversations (id, title, updated_at, utterances_json)
@@ -723,12 +738,20 @@ app.post('/api/conversations', async (req, res) => {
     ]);
     res.json({ success: true, id: conversation.id });
   } catch (error) {
+    if (error instanceof ValidationError) {
+      res.status(400).json({ error: error.message });
+      return;
+    }
     res.status(500).json({ error: (error as Error).message });
   }
 });
 
 app.delete('/api/conversations/:id', async (req, res) => {
   try {
+    if (!isValidId(req.params.id)) {
+      res.status(400).json({ error: 'Invalid conversation id' });
+      return;
+    }
     const database = await getDb();
     await database.run('DELETE FROM conversations WHERE id = ?', [req.params.id]);
     res.json({ success: true });
@@ -745,6 +768,24 @@ if (existsSync(path.join(distDir, 'index.html'))) {
   app.use(express.static(distDir));
   app.get('/{*splat}', (_req, res) => res.sendFile(path.join(distDir, 'index.html')));
 }
+
+app.use((error: unknown, _req: Request, res: Response, next: NextFunction) => {
+  if (res.headersSent) {
+    next(error);
+    return;
+  }
+  const candidate = error as { type?: string; status?: number };
+  if (candidate?.type === 'entity.too.large' || candidate?.status === 413) {
+    res.status(413).json({ error: 'Request body is too large.' });
+    return;
+  }
+  if (error instanceof SyntaxError && 'body' in error) {
+    res.status(400).json({ error: 'Invalid JSON body.' });
+    return;
+  }
+  console.error('Unhandled request error:', error);
+  res.status(500).json({ error: 'Unexpected server error.' });
+});
 
 async function start() {
   await mkdir(recordingsDir, { recursive: true });
