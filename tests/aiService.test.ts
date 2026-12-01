@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildProviderAttempts,
   calculateDeltas,
   failureCooldownMs,
   isPlaceholderKey,
   parseJsonObject,
+  resolveProviderOrder,
   sanitizeWebSources,
   withOnline
 } from '../server/aiService.ts';
@@ -23,12 +25,36 @@ test('online model suffix is added exactly once', () => {
   assert.equal(withOnline('openrouter/free:online'), 'openrouter/free:online');
 });
 
+test('OpenRouter is first by default and explicit provider lists are honored', () => {
+  const enabled = ['gemini', 'openrouter'] as const;
+
+  assert.deepEqual(resolveProviderOrder(enabled, ''), ['openrouter', 'gemini']);
+  assert.deepEqual(resolveProviderOrder(enabled, 'gemini,openrouter'), ['gemini', 'openrouter']);
+  assert.deepEqual(resolveProviderOrder(enabled, 'openrouter'), ['openrouter']);
+  assert.deepEqual(resolveProviderOrder(['gemini'], 'openrouter'), ['gemini']);
+});
+
+test('grounded retries stay with the same provider before moving on', () => {
+  assert.deepEqual(buildProviderAttempts(['openrouter', 'gemini'], true), [
+    { provider: 'openrouter', grounded: true },
+    { provider: 'openrouter', grounded: false },
+    { provider: 'gemini', grounded: true },
+    { provider: 'gemini', grounded: false }
+  ]);
+  assert.deepEqual(buildProviderAttempts(['openrouter', 'gemini'], false), [
+    { provider: 'openrouter', grounded: false },
+    { provider: 'gemini', grounded: false }
+  ]);
+});
+
 test('cooldown logic separates grounding-only errors from provider failures', () => {
   assert.equal(
     failureCooldownMs(new Error('Google Search grounding is not available on the free tier'), true),
     0
   );
   assert.ok(failureCooldownMs(new Error('RESOURCE_EXHAUSTED quota exceeded'), true) > 0);
+  assert.equal(failureCooldownMs(new Error('request timed out'), true), 0);
+  assert.equal(failureCooldownMs(new Error('HTTP 503 UNAVAILABLE'), true), 0);
   assert.ok(failureCooldownMs(new Error('request timed out'), false) > 0);
   assert.ok(failureCooldownMs(new Error('HTTP 503 UNAVAILABLE'), false) > 0);
 });

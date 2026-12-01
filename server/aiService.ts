@@ -49,29 +49,36 @@ const openRouterMaxTokens = Math.max(256, Number(process.env.OPENROUTER_MAX_TOKE
 // Short defaults keep spoken turns responsive. Override for slower providers.
 const AI_REQUEST_TIMEOUT_MS = Math.max(1000, Number(process.env.AI_REQUEST_TIMEOUT_MS) || 20000);
 const AI_TOTAL_TIMEOUT_MS = Math.max(AI_REQUEST_TIMEOUT_MS, Number(process.env.AI_TOTAL_TIMEOUT_MS) || 30000);
+// Grounding can be slower than a plain completion. Set a shorter value to fall
+// back to an ungrounded answer faster when web search stalls.
+const AI_GROUNDING_TIMEOUT_MS = Math.max(3000, Number(process.env.AI_GROUNDING_TIMEOUT_MS) || AI_REQUEST_TIMEOUT_MS);
 const AI_FAILURE_COOLDOWN_MS = Math.max(1000, Number(process.env.AI_FAILURE_COOLDOWN_MS) || 600000);
 const AI_MAX_COOLDOWN_MS = Math.max(AI_FAILURE_COOLDOWN_MS, 3600000);
 
-type AiProvider = 'gemini' | 'openrouter';
+export type AiProvider = 'gemini' | 'openrouter';
+export const DEFAULT_PROVIDER_ORDER: readonly AiProvider[] = ['openrouter', 'gemini'];
 const enabledProviders: AiProvider[] = [
   ...(apiKey ? (['gemini'] as AiProvider[]) : []),
   ...(openRouterKey ? (['openrouter'] as AiProvider[]) : [])
 ];
 
-// Default order is Gemini then OpenRouter. Set AI_PROVIDER_ORDER=openrouter,gemini
-// to prefer the faster provider immediately without waiting for a cooldown.
-function resolveProviderOrder(): AiProvider[] {
-  const requested = String(process.env.AI_PROVIDER_ORDER || '')
+// OpenRouter is first by default so an exhausted Gemini key never sits in the
+// critical path. An explicit list is authoritative: include both providers to
+// keep automatic fallback, or list one to skip a known-bad provider entirely.
+export function resolveProviderOrder(
+  enabled: readonly AiProvider[],
+  requested: string | undefined = process.env.AI_PROVIDER_ORDER
+): AiProvider[] {
+  const parsed = String(requested || '')
     .split(',')
     .map((value) => value.trim().toLowerCase())
     .filter((value): value is AiProvider => value === 'gemini' || value === 'openrouter');
-  return [
-    ...requested.filter((provider) => enabledProviders.includes(provider)),
-    ...enabledProviders.filter((provider) => !requested.includes(provider))
-  ];
+  const preferred = parsed.length ? parsed : DEFAULT_PROVIDER_ORDER;
+  const usable = preferred.filter((provider) => enabled.includes(provider));
+  return usable.length ? usable : [...enabled];
 }
 
-const activeProviders = resolveProviderOrder();
+const activeProviders = resolveProviderOrder(enabledProviders);
 
 export interface EvaluationInput {
   mode: 'LIVE_COACH' | 'CONVERSATION' | 'INTERVIEW';
@@ -230,9 +237,11 @@ function markSuccess(provider: AiProvider) {
 
 export function failureCooldownMs(error: unknown, grounded: boolean): number {
   const raw = rawError(error);
+  // A grounded attempt can fail because the search tool is slow/unavailable
+  // while the provider itself is fine. Do not cool down the provider in that
+  // case; the interleaved plain retry below can answer immediately.
   const groundingOnly = grounded &&
-    /google search|grounding|web search|tool[s]? (?:are |is )?(?:not |n.t )?(?:supported|available)|free tier/i.test(raw) &&
-    !/RESOURCE_EXHAUSTED|quota|429|rate.limit|api key|401|403/i.test(raw);
+    !/RESOURCE_EXHAUSTED|quota|429|rate.limit|api key|401|403|NOT_FOUND|404|no longer available/i.test(raw);
   if (groundingOnly) return 0;
   if (/RESOURCE_EXHAUSTED|quota|429|rate.limit/i.test(raw)) return AI_FAILURE_COOLDOWN_MS;
   if (/401|403|API key|unauthorized|permission|NOT_FOUND|404|no longer available|model is unavailable/i.test(raw)) {
@@ -277,15 +286,29 @@ function availableProviders(): AiProvider[] {
   return [soonest];
 }
 
-function providerAttempts(grounded: boolean): { provider: AiProvider; grounded: boolean }[] {
-  requireProviders();
-  const providers = availableProviders();
-  const attempts = providers.map((provider) => ({ provider, grounded }));
-  if (!grounded) return attempts;
+export interface ProviderAttempt {
+  provider: AiProvider;
+  grounded: boolean;
+}
 
-  // Grounding can fail independently of the provider (paid search tier, model
-  // without tools). Retry each provider without grounding before giving up.
-  return [...attempts, ...providers.map((provider) => ({ provider, grounded: false }))];
+export function buildProviderAttempts(
+  providers: readonly AiProvider[],
+  grounded: boolean
+): ProviderAttempt[] {
+  if (!grounded) return providers.map((provider) => ({ provider, grounded: false }));
+
+  // Keep grounded and plain attempts for the same provider adjacent. If web
+  // search fails but the provider is healthy, the plain retry answers without
+  // waiting for a second provider's (possibly exhausted) grounded call.
+  return providers.flatMap((provider) => [
+    { provider, grounded: true },
+    { provider, grounded: false }
+  ]);
+}
+
+function providerAttempts(grounded: boolean): ProviderAttempt[] {
+  requireProviders();
+  return buildProviderAttempts(availableProviders(), grounded);
 }
 
 async function callProviderWith<T>(
@@ -307,10 +330,11 @@ async function callProviderWith<T>(
       break;
     }
     try {
+      const attemptTimeout = attempt.grounded ? AI_GROUNDING_TIMEOUT_MS : AI_REQUEST_TIMEOUT_MS;
       const result = await providerCalls[attempt.provider](
         prompt,
         attempt.grounded,
-        Math.min(AI_REQUEST_TIMEOUT_MS, remaining)
+        Math.min(attemptTimeout, remaining)
       );
       if (!result.text.trim()) throw new Error(`${label} returned an empty response`);
       const data = parse(result.text);
