@@ -22,6 +22,10 @@ import {
   escapeLike,
   isValidId,
   validateConversationPayload,
+  validateConversationReplyPayload,
+  validateEvaluationPayload,
+  validateInterviewStartPayload,
+  validateInterviewTurnPayload,
   validateSessionPayload,
   ValidationError
 } from './validation.ts';
@@ -205,47 +209,47 @@ async function cleanupExpiredRecordings() {
   return removed;
 }
 
+function sendAiError(res: Response, error: unknown) {
+  if (error instanceof ValidationError) {
+    res.status(400).json({ error: error.message });
+    return;
+  }
+  res.status(503).json({
+    error: error instanceof Error ? error.message : 'The AI request failed. Try again.'
+  });
+}
+
 app.post('/api/evaluate', async (req, res) => {
   try {
-    res.json(await evaluateSession(req.body));
+    res.json(await evaluateSession(validateEvaluationPayload(req.body)));
   } catch (error) {
-    res.status(500).json({ error: (error as Error).message });
+    sendAiError(res, error);
   }
 });
 
 app.post('/api/conversation-reply', async (req, res) => {
   try {
-    const reply = await generateConversationReply(req.body.transcript || '', req.body.history || []);
+    const payload = validateConversationReplyPayload(req.body);
+    const reply = await generateConversationReply(payload.transcript, payload.history);
     res.json({ reply });
   } catch (error) {
-    res.status(500).json({ error: (error as Error).message });
+    sendAiError(res, error);
   }
 });
 
 app.post('/api/interview/start', async (req, res) => {
   try {
-    res.json(await generateInterviewStart({
-      role: req.body?.role || 'General',
-      customQuestions: Array.isArray(req.body?.customQuestions) ? req.body.customQuestions : []
-    }));
+    res.json(await generateInterviewStart(validateInterviewStartPayload(req.body)));
   } catch (error) {
-    res.status(503).json({ error: (error as Error).message });
+    sendAiError(res, error);
   }
 });
 
 app.post('/api/interview/turn', async (req, res) => {
   try {
-    res.json(await generateInterviewTurn({
-      role: req.body?.role || 'General',
-      question: req.body?.question || '',
-      answer: req.body?.answer || '',
-      history: Array.isArray(req.body?.history) ? req.body.history : [],
-      customQuestions: Array.isArray(req.body?.customQuestions) ? req.body.customQuestions : [],
-      askedQuestions: Array.isArray(req.body?.askedQuestions) ? req.body.askedQuestions : [],
-      isFollowUp: !!req.body?.isFollowUp
-    }));
+    res.json(await generateInterviewTurn(validateInterviewTurnPayload(req.body)));
   } catch (error) {
-    res.status(503).json({ error: (error as Error).message });
+    sendAiError(res, error);
   }
 });
 

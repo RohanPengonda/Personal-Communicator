@@ -219,6 +219,98 @@ test('server enforces auth/CORS and reports honest progress stats', async (t) =>
   });
   assert.equal(invalidConversation.status, 400);
 
+  const invalidEvaluate = await fetch(`${base}/api/evaluate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ mode: 'NOPE', transcript: 'hello', contextPrompt: 'x', durationSeconds: 5 })
+  });
+  assert.equal(invalidEvaluate.status, 400);
+
+  const invalidEvaluateBaseline = await fetch(`${base}/api/evaluate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({
+      mode: 'LIVE_COACH',
+      contextPrompt: 'x',
+      transcript: 'hello',
+      durationSeconds: 5,
+      previousAttemptSession: { metrics: { clarity: 'high' } }
+    })
+  });
+  assert.equal(invalidEvaluateBaseline.status, 400);
+
+  const liveEvaluation = await fetch(`${base}/api/evaluate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({
+      mode: 'LIVE_COACH',
+      contextPrompt: 'x',
+      transcript: 'hello there, this is a practice answer',
+      durationSeconds: 30
+    })
+  });
+  assert.equal(liveEvaluation.status, 200);
+  assert.equal((await liveEvaluation.json()).source, 'MOCK');
+
+  // Without a provider, an interview must fail instead of silently returning a
+  // heuristic score that ignores the candidate's answers.
+  const interviewEvaluation = await fetch(`${base}/api/evaluate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({
+      mode: 'INTERVIEW',
+      contextPrompt: 'Role: Engineer',
+      transcript: 'Question 1: Tell me about yourself.\nAnswer: I build reliable services.',
+      durationSeconds: 60
+    })
+  });
+  assert.equal(interviewEvaluation.status, 503);
+  assert.match((await interviewEvaluation.json()).error, /requires an AI provider/i);
+
+  const invalidReply = await fetch(`${base}/api/conversation-reply`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ transcript: 12, history: 'nope' })
+  });
+  assert.equal(invalidReply.status, 400);
+
+  const invalidStart = await fetch(`${base}/api/interview/start`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ role: 'Engineer', customQuestions: 'not-a-list' })
+  });
+  assert.equal(invalidStart.status, 400);
+
+  const invalidTurn = await fetch(`${base}/api/interview/turn`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({
+      role: 'Engineer',
+      question: 'Tell me about yourself',
+      answer: '',
+      history: [],
+      customQuestions: [],
+      askedQuestions: [],
+      isFollowUp: 'yes'
+    })
+  });
+  assert.equal(invalidTurn.status, 400);
+
+  const turnWithoutProvider = await fetch(`${base}/api/interview/turn`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({
+      role: 'Engineer',
+      question: 'Tell me about yourself',
+      answer: 'I build reliable services.',
+      history: [{ speaker: 'AI', text: 'Tell me about yourself' }],
+      customQuestions: ['Why this role?'],
+      askedQuestions: ['Tell me about yourself'],
+      isFollowUp: false
+    })
+  });
+  assert.equal(turnWithoutProvider.status, 503);
+
   const invalidDelete = await fetch(`${base}/api/conversations/bad%25id`, {
     method: 'DELETE',
     headers: { Cookie: cookie }

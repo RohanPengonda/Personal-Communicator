@@ -81,6 +81,7 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
   const trackerRef = useRef<SpeechTracker | null>(null);
   const cameraStreamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<SessionRecorder | null>(null);
+  const pendingRecordingRef = useRef<Blob | null>(null);
   const silenceIntervalRef = useRef<number | null>(null);
   const chatRef = useRef<ChatItem[]>([]);
   const qaRef = useRef<InterviewQa[]>([]);
@@ -340,6 +341,7 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
     const role = lines.length && !customQuestions.length ? lines.join(' ') : selectedRole;
 
     setError('');
+    pendingRecordingRef.current = null;
     roleRef.current = role;
     setInterviewRole(role);
     customQuestionsRef.current = customQuestions;
@@ -392,10 +394,16 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
 
     const qa = qaRef.current;
     if (!qa.length) {
-      await stopRecorder();
       setError('Answer at least one question before ending the interview.');
+      if (voiceEnabledRef.current) void startListeningRef.current();
       return;
     }
+
+    // Stop capture before evaluation so a provider failure cannot leave the
+    // camera/microphone recording in the background. Keep the blob so a retry
+    // after an AI failure can still upload the video.
+    const stopped = await stopRecorder();
+    if (stopped) pendingRecordingRef.current = stopped;
 
     isThinkingRef.current = true;
     setIsThinking(true);
@@ -416,7 +424,8 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
       });
 
       const sessionId = `sess-${crypto.randomUUID()}`;
-      const recording = await stopRecorder();
+      const recording = pendingRecordingRef.current;
+      pendingRecordingRef.current = null;
       let mediaUrl: string | undefined;
       if (recording) {
         try {
@@ -461,7 +470,7 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
 
       onSessionComplete(newSession);
     } catch (caught) {
-      setError(`Could not save the session: ${(caught as Error).message}`);
+      setError(`Could not finish the interview: ${(caught as Error).message}`);
     } finally {
       isThinkingRef.current = false;
       setIsThinking(false);

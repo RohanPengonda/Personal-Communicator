@@ -76,6 +76,9 @@ export async function evaluateSession(input: EvaluationInput): Promise<Evaluatio
   try {
     return await post<EvaluationResult>('/evaluate', input);
   } catch (error) {
+    // Interviews are graded Q&A: a silent local fallback would return a
+    // plausible-looking score that ignores the answers, so surface the error.
+    if (input.mode === 'INTERVIEW') throw error;
     console.warn('Evaluation API unavailable, using minimal local fallback:', error);
     return localFallback(input);
   }

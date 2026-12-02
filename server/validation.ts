@@ -2,6 +2,7 @@ import type {
   CommunicationMetrics,
   EvaluationSource,
   InterviewQa,
+  InterviewTurnInput,
   InterviewVerdict,
   MarkerType,
   SavedConversation,
@@ -362,5 +363,116 @@ export function validateConversationPayload(value: unknown): SavedConversation {
     title: requiredString(value, 'title', 'Conversation title', LIMITS.label, false),
     updatedAt: requireTimestamp(value, 'updatedAt', 'Conversation timestamp'),
     utterances: validateUtterances(value.utterances)
+  };
+}
+
+function validateChatHistory(
+  value: unknown,
+  label: string
+): { speaker: Utterance['speaker']; text: string }[] {
+  return arrayField({ history: value }, 'history', label, LIMITS.utterances)
+    .map((entry, index) => {
+      if (!isRecord(entry)) fail(`${label} item ${index + 1} must be an object`);
+      const speaker = entry.speaker;
+      if (!SPEAKERS.has(speaker as Utterance['speaker'])) {
+        fail(`${label} item ${index + 1} has an invalid speaker`);
+      }
+      return {
+        speaker: speaker as Utterance['speaker'],
+        text: requiredString(entry, 'text', `${label} item ${index + 1} text`, LIMITS.text)
+      };
+    });
+}
+
+function validateStringList(
+  value: unknown,
+  label: string,
+  itemMax: number,
+  maxItems: number
+): string[] {
+  return arrayField({ items: value }, 'items', label, maxItems)
+    .map((entry, index) => {
+      if (typeof entry !== 'string') fail(`${label} item ${index + 1} must be a string`);
+      if (entry.length > itemMax) fail(`${label} item ${index + 1} is too long`);
+      return entry;
+    });
+}
+
+function validatePreviousSession(value: unknown): Session | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (!isRecord(value)) fail('Previous attempt must be an object');
+  // Only the metrics are read (the client sends a full saved session), so keep
+  // this tolerant of older stored session shapes.
+  return { ...value, metrics: validateMetrics(value.metrics) } as unknown as Session;
+}
+
+export interface EvaluationRequest {
+  mode: TrainingMode;
+  contextPrompt: string;
+  targetAudience?: string;
+  transcript: string;
+  durationSeconds: number;
+  wordTimings?: WordTiming[];
+  previousAttemptSession?: Session | null;
+}
+
+export function validateEvaluationPayload(value: unknown): EvaluationRequest {
+  if (!isRecord(value)) fail('Evaluation payload must be an object');
+  const mode = value.mode;
+  if (!MODES.has(mode as TrainingMode)) fail('Evaluation mode is invalid');
+
+  return {
+    mode: mode as TrainingMode,
+    contextPrompt: requiredString(value, 'contextPrompt', 'Evaluation context', LIMITS.prompt),
+    targetAudience: optionalString(value, 'targetAudience', 'Evaluation audience', LIMITS.label),
+    transcript: requiredString(value, 'transcript', 'Evaluation transcript', LIMITS.transcript, false),
+    durationSeconds: finiteNumber(value.durationSeconds, 'Evaluation duration', 0, 86_400),
+    wordTimings: validateWordTimings(value.wordTimings),
+    previousAttemptSession: validatePreviousSession(value.previousAttemptSession)
+  };
+}
+
+export interface ConversationReplyRequest {
+  transcript: string;
+  history: { speaker: Utterance['speaker']; text: string }[];
+}
+
+export function validateConversationReplyPayload(value: unknown): ConversationReplyRequest {
+  if (!isRecord(value)) fail('Conversation reply payload must be an object');
+  return {
+    transcript: requiredString(value, 'transcript', 'Conversation transcript', LIMITS.transcript, false),
+    history: validateChatHistory(value.history, 'Conversation history')
+  };
+}
+
+export interface InterviewStartRequest {
+  role: string;
+  customQuestions: string[];
+}
+
+export function validateInterviewStartPayload(value: unknown): InterviewStartRequest {
+  if (!isRecord(value)) fail('Interview start payload must be an object');
+  return {
+    role: requiredString(value, 'role', 'Interview role', LIMITS.label, false),
+    customQuestions: validateStringList(value.customQuestions, 'Custom questions', LIMITS.shortText, LIMITS.interviewQa)
+  };
+}
+
+export function validateInterviewTurnPayload(value: unknown): InterviewTurnInput {
+  if (!isRecord(value)) fail('Interview turn payload must be an object');
+  const isFollowUp = value.isFollowUp;
+  if (isFollowUp !== undefined && isFollowUp !== null && typeof isFollowUp !== 'boolean') {
+    fail('isFollowUp must be true or false');
+  }
+
+  return {
+    role: requiredString(value, 'role', 'Interview role', LIMITS.label, false),
+    question: requiredString(value, 'question', 'Interview question', LIMITS.shortText, false),
+    answer: requiredString(value, 'answer', 'Interview answer', LIMITS.text, false),
+    history: validateChatHistory(value.history, 'Interview history'),
+    customQuestions: validateStringList(value.customQuestions, 'Custom questions', LIMITS.shortText, LIMITS.interviewQa),
+    askedQuestions: validateStringList(value.askedQuestions, 'Asked questions', LIMITS.shortText, LIMITS.interviewQa),
+    isFollowUp: isFollowUp === true
   };
 }

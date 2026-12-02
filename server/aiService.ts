@@ -464,10 +464,18 @@ export async function evaluateSession(input: EvaluationInput): Promise<Evaluatio
     try {
       result = await evaluateWithAi(input);
     } catch (error) {
+      if (input.mode === 'INTERVIEW') {
+        // An interview is a graded Q&A. Silently swapping in the heuristic
+        // engine would show a confident score that ignores the actual answers.
+        throw new Error(`Interview evaluation requires an AI provider: ${(error as Error).message}`);
+      }
       console.warn('AI evaluation failed, using local mock engine:', (error as Error).message);
       result = generateIntelligentMockEvaluation(input);
     }
   } else {
+    if (input.mode === 'INTERVIEW') {
+      throw new Error('Interview evaluation requires an AI provider. Set GEMINI_API_KEY or OPENROUTER_API_KEY.');
+    }
     result = generateIntelligentMockEvaluation(input);
   }
 
