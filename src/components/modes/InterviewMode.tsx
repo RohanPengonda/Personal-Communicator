@@ -93,6 +93,7 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
   const isListeningRef = useRef(false);
   const isThinkingRef = useRef(false);
   const speakingRef = useRef(false);
+  const speechIdRef = useRef(0);
   const voiceEnabledRef = useRef(true);
   const startedAtRef = useRef(0);
   const finalizingRef = useRef(false);
@@ -137,6 +138,8 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
     void stopRecorder();
     cameraStreamRef.current?.getTracks().forEach((track) => track.stop());
     cameraStreamRef.current = null;
+    speechIdRef.current += 1;
+    speakingRef.current = false;
     window.speechSynthesis?.cancel();
   }, [stopRecorder]);
 
@@ -172,11 +175,14 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
 
   const speak = useCallback((text: string) => {
     if (!voiceEnabledRef.current || !('speechSynthesis' in window) || !text.trim()) return;
+    const speechId = speechIdRef.current + 1;
+    speechIdRef.current = speechId;
     window.speechSynthesis.cancel();
     speakingRef.current = true;
     const utterance = new SpeechSynthesisUtterance(text);
-    utterance.rate = 1;
+    utterance.rate = 1.05;
     const resume = () => {
+      if (speechIdRef.current !== speechId) return;
       speakingRef.current = false;
       if (phaseRef.current === 'chat' && voiceEnabledRef.current) void startListeningRef.current();
     };
@@ -308,7 +314,9 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
         ? result.followUp
         : result.nextQuestion;
       appendQuestion(nextQuestion, !currentIsFollowUpRef.current && !!result.followUp);
-      speak(`${result.feedback} A strong answer would be: ${result.modelAnswer} ${nextQuestion}`);
+      // Keep the spoken loop short. The full model answer stays visible in the
+      // feedback card; reading it aloud made every turn feel like a lecture.
+      speak(`${result.feedback} ${nextQuestion}`);
     } catch (caught) {
       setError(`Interview reply failed: ${(caught as Error).message}`);
     } finally {
@@ -378,6 +386,7 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
     const tracker = trackerRef.current;
     if (tracker) await tracker.stop();
     trackerRef.current = null;
+    speechIdRef.current += 1;
     window.speechSynthesis?.cancel();
     speakingRef.current = false;
 

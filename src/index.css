@@ -398,6 +398,26 @@ body {
   background: #fbfaf7;
 }
 
+.composer.voice-composer { grid-template-columns: 44px minmax(0, 1fr); }
+
+.voice-status {
+  min-height: 46px;
+  display: flex;
+  align-items: center;
+  padding: 0 14px;
+  border: 1px dashed #d8d2c4;
+  border-radius: 11px;
+  background: #fff;
+  color: #59635f;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.chat-interim .chat-bubble {
+  opacity: 0.62;
+  font-style: italic;
+}
+
 .composer input {
   height: 46px;
   width: 100%;
