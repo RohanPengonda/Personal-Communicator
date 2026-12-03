@@ -31,6 +31,15 @@ import {
 } from './validation.ts';
 
 const app = express();
+
+// Behind a TLS-terminating proxy, X-Forwarded-Proto determines req.secure and
+// therefore whether the session cookie is marked Secure. Opt in explicitly:
+// TRUST_PROXY=1 (one hop) or a comma-separated list of trusted proxies.
+const trustProxy = process.env.TRUST_PROXY?.trim();
+if (trustProxy) {
+  app.set('trust proxy', /^\d+$/.test(trustProxy) ? Number(trustProxy) : trustProxy);
+}
+
 const PORT = Number(process.env.PORT || 3001);
 const HOST = process.env.HOST || '127.0.0.1';
 const recordingsDir = path.resolve(process.cwd(), 'recordings');
@@ -58,13 +67,14 @@ app.use(express.json({ limit: '2mb' }));
 
 // Optional single-user gate. The browser never stores or sends the raw
 // passcode: a successful login sets an HttpOnly, SameSite cookie signed by the
-// server. <video> and download links send that cookie automatically.
+// server and recorded in SQLite, so logout can revoke it. Lockouts also live
+// in SQLite, so a restart cannot reset a brute-force lockout.
+// <video> and download links send that cookie automatically.
 const SESSION_COOKIE = 'cc_session';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const LOGIN_LOCK_THRESHOLD = 5;
 const LOGIN_LOCK_MS = 15 * 60 * 1000;
 const authSecret = process.env.AUTH_SECRET || createHash('sha256').update(`cc-session:${appPasscode}`).digest('hex');
-const loginAttempts = new Map<string, { count: number; lockedUntil: number }>();
 
 function readCookies(header?: string): Record<string, string> {
   const cookies: Record<string, string> = {};
@@ -88,13 +98,35 @@ function passcodeMatches(supplied: string): boolean {
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
-function createSessionToken(): string {
-  const payload = `v1.${Date.now() + SESSION_TTL_MS}.${randomBytes(12).toString('hex')}`;
+async function pruneAuthRows() {
+  const database = await getDb();
+  await database.run('DELETE FROM auth_sessions WHERE expires_at <= ?', [Date.now()]);
+  await database.run(
+    'DELETE FROM auth_lockouts WHERE locked_until > 0 AND locked_until <= ?',
+    [Date.now()]
+  );
+}
+
+async function createSessionToken(): Promise<string> {
+  const expiresAt = Date.now() + SESSION_TTL_MS;
+  const payload = `v1.${expiresAt}.${randomBytes(12).toString('hex')}`;
   const signature = createHmac('sha256', authSecret).update(payload).digest('base64url');
+  const database = await getDb();
+  await database.run(
+    'INSERT INTO auth_sessions (token_id, expires_at) VALUES (?, ?)',
+    [payload.split('.')[2], expiresAt]
+  );
   return `${payload}.${signature}`;
 }
 
-function isAuthenticated(req: Request): boolean {
+async function revokeSessionToken(token: string) {
+  const parts = token.split('.');
+  if (parts.length !== 4 || parts[0] !== 'v1') return;
+  const database = await getDb();
+  await database.run('DELETE FROM auth_sessions WHERE token_id = ?', [parts[2]]);
+}
+
+async function isAuthenticated(req: Request): Promise<boolean> {
   if (!appPasscode) return true;
   const token = readCookies(req.headers.cookie)[SESSION_COOKIE];
   if (!token) return false;
@@ -106,15 +138,56 @@ function isAuthenticated(req: Request): boolean {
     .update(`${parts[0]}.${parts[1]}.${parts[2]}`)
     .digest();
   const supplied = Buffer.from(parts[3], 'base64url');
-  return supplied.length === expected.length && timingSafeEqual(supplied, expected);
+  if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) return false;
+
+  // A valid signature alone is not enough: logout must revoke the cookie.
+  const database = await getDb();
+  const session = await database.get<{ expires_at: number }>(
+    'SELECT expires_at FROM auth_sessions WHERE token_id = ?',
+    [parts[2]]
+  );
+  return !!session && Number(session.expires_at) > Date.now();
 }
 
-app.get('/api/auth-status', (req, res) => res.json({
-  enabled: !!appPasscode,
-  authenticated: isAuthenticated(req)
-}));
+interface LockoutRow { failures: number; locked_until: number }
 
-app.post('/api/auth/login', (req, res) => {
+async function readLockout(ip: string): Promise<{ failures: number; lockedUntil: number }> {
+  const database = await getDb();
+  const row = await database.get<LockoutRow>(
+    'SELECT failures, locked_until FROM auth_lockouts WHERE ip = ?',
+    [ip]
+  );
+  const lockedUntil = Number(row?.locked_until ?? 0);
+  const lockExpired = lockedUntil > 0 && lockedUntil <= Date.now();
+  // Keep counting failures below the threshold; only reset once a previous
+  // lockout has actually expired.
+  return {
+    failures: lockExpired ? 0 : Number(row?.failures ?? 0),
+    lockedUntil: lockExpired ? 0 : lockedUntil
+  };
+}
+
+async function setLockout(ip: string, failures: number, lockedUntil: number) {
+  const database = await getDb();
+  await database.run(
+    'INSERT OR REPLACE INTO auth_lockouts (ip, failures, locked_until) VALUES (?, ?, ?)',
+    [ip, failures, lockedUntil]
+  );
+}
+
+async function clearLockout(ip: string) {
+  const database = await getDb();
+  await database.run('DELETE FROM auth_lockouts WHERE ip = ?', [ip]);
+}
+
+app.get('/api/auth-status', async (req, res) => {
+  res.json({
+    enabled: !!appPasscode,
+    authenticated: await isAuthenticated(req)
+  });
+});
+
+app.post('/api/auth/login', async (req, res) => {
   if (!appPasscode) {
     res.json({ authenticated: true });
     return;
@@ -122,45 +195,62 @@ app.post('/api/auth/login', (req, res) => {
 
   const ip = req.ip || req.socket.remoteAddress || 'unknown';
   const now = Date.now();
-  const record = loginAttempts.get(ip);
-  if (record && record.lockedUntil > now) {
-    res.status(429).json({ error: 'Too many failed attempts. Try again later.' });
-    return;
-  }
+  try {
+    await pruneAuthRows();
+    const { failures, lockedUntil } = await readLockout(ip);
+    if (lockedUntil > now) {
+      res.status(429).json({ error: 'Too many failed attempts. Try again later.' });
+      return;
+    }
 
-  const supplied = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
-  if (!passcodeMatches(supplied)) {
-    const count = (record && record.lockedUntil <= now ? record.count : 0) + 1;
-    const lockedUntil = count >= LOGIN_LOCK_THRESHOLD ? now + LOGIN_LOCK_MS : 0;
-    loginAttempts.set(ip, { count, lockedUntil });
-    res.status(401).json({
-      error: lockedUntil
-        ? 'Too many failed attempts. Try again later.'
-        : 'Incorrect passcode.'
+    const supplied = typeof req.body?.passcode === 'string' ? req.body.passcode : '';
+    if (!passcodeMatches(supplied)) {
+      const count = failures + 1;
+      const lockedUntil = count >= LOGIN_LOCK_THRESHOLD ? now + LOGIN_LOCK_MS : 0;
+      await setLockout(ip, count, lockedUntil);
+      res.status(401).json({
+        error: lockedUntil
+          ? 'Too many failed attempts. Try again later.'
+          : 'Incorrect passcode.'
+      });
+      return;
+    }
+
+    await clearLockout(ip);
+    res.cookie(SESSION_COOKIE, await createSessionToken(), {
+      httpOnly: true,
+      sameSite: 'strict',
+      secure: req.secure,
+      maxAge: SESSION_TTL_MS,
+      path: '/'
     });
-    return;
+    res.json({ authenticated: true });
+  } catch (error) {
+    console.error('Login failed:', error);
+    res.status(500).json({ error: 'Could not sign in. Try again.' });
   }
+});
 
-  loginAttempts.delete(ip);
-  res.cookie(SESSION_COOKIE, createSessionToken(), {
+app.post('/api/auth/logout', async (req, res) => {
+  const token = readCookies(req.headers.cookie)[SESSION_COOKIE];
+  if (token) await revokeSessionToken(token);
+  res.clearCookie(SESSION_COOKIE, {
     httpOnly: true,
     sameSite: 'strict',
     secure: req.secure,
-    maxAge: SESSION_TTL_MS,
     path: '/'
   });
-  res.json({ authenticated: true });
-});
-
-app.post('/api/auth/logout', (_req, res) => {
-  res.clearCookie(SESSION_COOKIE, { httpOnly: true, sameSite: 'strict', path: '/' });
   res.json({ authenticated: false });
 });
 
-app.use(['/api', '/recordings'], (req, res, next) => {
-  if (!appPasscode || isAuthenticated(req)) return next();
-  if (['/auth-status', '/auth/login', '/auth/logout'].includes(req.path)) return next();
-  res.status(401).json({ error: 'Passcode required' });
+app.use(['/api', '/recordings'], async (req, res, next) => {
+  try {
+    if (!appPasscode || await isAuthenticated(req)) return next();
+    if (['/auth-status', '/auth/login', '/auth/logout'].includes(req.path)) return next();
+    res.status(401).json({ error: 'Passcode required' });
+  } catch (error) {
+    next(error);
+  }
 });
 
 app.use('/recordings', express.static(recordingsDir));

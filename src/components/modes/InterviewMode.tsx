@@ -38,6 +38,14 @@ const formatClock = (seconds: number) => {
   const value = Math.max(0, Math.round(seconds));
   return `${Math.floor(value / 60).toString().padStart(2, '0')}:${(value % 60).toString().padStart(2, '0')}`;
 };
+// Camera can be switched on or off mid-interview, which restarts the
+// MediaRecorder. Combine the resulting segments so nothing is lost.
+const buildRecording = (segments: Blob[]): Blob | null => {
+  const valid = segments.filter((segment) => segment.size > 0);
+  if (!valid.length) return null;
+  if (valid.length === 1) return valid[0];
+  return new Blob(valid, { type: valid[0].type || 'video/webm' });
+};
 const silenceMs = 2200;
 
 interface ChatItem {
@@ -81,7 +89,10 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
   const trackerRef = useRef<SpeechTracker | null>(null);
   const cameraStreamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<SessionRecorder | null>(null);
-  const pendingRecordingRef = useRef<Blob | null>(null);
+  const recordedSegmentsRef = useRef<Blob[]>([]);
+  const endingRef = useRef(false);
+  const aliveRef = useRef(true);
+  const cameraBusyRef = useRef(false);
   const silenceIntervalRef = useRef<number | null>(null);
   const chatRef = useRef<ChatItem[]>([]);
   const qaRef = useRef<InterviewQa[]>([]);
@@ -116,6 +127,11 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
     }
   }, []);
 
+  const stopAndKeepRecording = useCallback(async () => {
+    const stopped = await stopRecorder();
+    if (stopped && stopped.size > 0) recordedSegmentsRef.current.push(stopped);
+  }, [stopRecorder]);
+
   useEffect(() => {
     phaseRef.current = phase;
     chatRef.current = chat;
@@ -132,16 +148,20 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
     }
   }, [phase]);
 
-  useEffect(() => () => {
-    if (silenceIntervalRef.current !== null) window.clearInterval(silenceIntervalRef.current);
-    void trackerRef.current?.stop();
-    trackerRef.current = null;
-    void stopRecorder();
-    cameraStreamRef.current?.getTracks().forEach((track) => track.stop());
-    cameraStreamRef.current = null;
-    speechIdRef.current += 1;
-    speakingRef.current = false;
-    window.speechSynthesis?.cancel();
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      if (silenceIntervalRef.current !== null) window.clearInterval(silenceIntervalRef.current);
+      void trackerRef.current?.stop();
+      trackerRef.current = null;
+      void stopRecorder();
+      cameraStreamRef.current?.getTracks().forEach((track) => track.stop());
+      cameraStreamRef.current = null;
+      speechIdRef.current += 1;
+      speakingRef.current = false;
+      window.speechSynthesis?.cancel();
+    };
   }, [stopRecorder]);
 
   const appendChat = useCallback((item: Omit<ChatItem, 'id' | 'seconds' | 'timestamp'>) => {
@@ -185,7 +205,9 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
     const resume = () => {
       if (speechIdRef.current !== speechId) return;
       speakingRef.current = false;
-      if (phaseRef.current === 'chat' && voiceEnabledRef.current) void startListeningRef.current();
+      if (aliveRef.current && phaseRef.current === 'chat' && voiceEnabledRef.current) {
+        void startListeningRef.current();
+      }
     };
     utterance.onend = resume;
     utterance.onerror = resume;
@@ -231,6 +253,11 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
     } catch {
       await tracker.stop();
       setError('Microphone could not be started. Check browser permissions and try again.');
+      return;
+    }
+
+    if (!aliveRef.current) {
+      await tracker.stop();
       return;
     }
 
@@ -292,6 +319,10 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
         isFollowUp: currentIsFollowUpRef.current
       });
 
+      // The user may have ended the interview or left the page while this
+      // request was in flight. Do not append a stale question or speak it.
+      if (!aliveRef.current || endingRef.current) return;
+
       qaRef.current = [...qaRef.current, {
         question,
         answer: transcript,
@@ -319,7 +350,9 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
       // feedback card; reading it aloud made every turn feel like a lecture.
       speak(`${result.feedback} ${nextQuestion}`);
     } catch (caught) {
-      setError(`Interview reply failed: ${(caught as Error).message}`);
+      if (aliveRef.current) {
+        setError(`Interview reply failed: ${(caught as Error).message}`);
+      }
     } finally {
       isThinkingRef.current = false;
       setIsThinking(false);
@@ -341,7 +374,8 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
     const role = lines.length && !customQuestions.length ? lines.join(' ') : selectedRole;
 
     setError('');
-    pendingRecordingRef.current = null;
+    recordedSegmentsRef.current = [];
+    endingRef.current = false;
     roleRef.current = role;
     setInterviewRole(role);
     customQuestionsRef.current = customQuestions;
@@ -361,9 +395,12 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
     try {
       const result = await startInterview({ role, customQuestions });
 
+      if (!aliveRef.current) return;
+
       // Start the recorder only after the interview is confirmed, so a failed
-      // AI start cannot leave the camera recording in the background.
-      if (cameraStreamRef.current) {
+      // AI start cannot leave the camera recording in the background. It may
+      // already be running if the camera was switched on during this await.
+      if (cameraStreamRef.current && !recorderRef.current) {
         const recorder = new SessionRecorder();
         if (recorder.start(cameraStreamRef.current)) recorderRef.current = recorder;
       }
@@ -372,9 +409,11 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
       speak(result.question);
     } catch (caught) {
       await stopRecorder();
-      setError(`Could not start the interview: ${(caught as Error).message}`);
-      phaseRef.current = 'setup';
-      setPhase('setup');
+      if (aliveRef.current) {
+        setError(`Could not start the interview: ${(caught as Error).message}`);
+        phaseRef.current = 'setup';
+        setPhase('setup');
+      }
     } finally {
       isThinkingRef.current = false;
       setIsThinking(false);
@@ -382,6 +421,11 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
   };
 
   const handleEnd = async () => {
+    // A second click can land while the recorder is stopping or the evaluation
+    // is in flight. Ignore it instead of submitting the session twice.
+    if (endingRef.current || isThinkingRef.current) return;
+    endingRef.current = true;
+
     stopSilenceWatcher();
     isListeningRef.current = false;
     setIsListening(false);
@@ -396,14 +440,14 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
     if (!qa.length) {
       setError('Answer at least one question before ending the interview.');
       if (voiceEnabledRef.current) void startListeningRef.current();
+      endingRef.current = false;
       return;
     }
 
     // Stop capture before evaluation so a provider failure cannot leave the
-    // camera/microphone recording in the background. Keep the blob so a retry
-    // after an AI failure can still upload the video.
-    const stopped = await stopRecorder();
-    if (stopped) pendingRecordingRef.current = stopped;
+    // camera/microphone recording in the background. Segments are kept so a
+    // retry after an AI failure can still upload the video.
+    await stopAndKeepRecording();
 
     isThinkingRef.current = true;
     setIsThinking(true);
@@ -423,16 +467,20 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
         previousAttemptSession
       });
 
+      if (!aliveRef.current) return;
+
       const sessionId = `sess-${crypto.randomUUID()}`;
-      const recording = pendingRecordingRef.current;
-      pendingRecordingRef.current = null;
+      const recording = buildRecording(recordedSegmentsRef.current);
+      recordedSegmentsRef.current = [];
       let mediaUrl: string | undefined;
       if (recording) {
         try {
           mediaUrl = await api.uploadRecording(sessionId, recording);
         } catch (error) {
           console.warn('Recording upload failed:', error);
-          setError('The video could not be uploaded. The session will still be saved without it.');
+          if (aliveRef.current) {
+            setError('The video could not be uploaded. The session will still be saved without it.');
+          }
         }
       }
 
@@ -468,31 +516,55 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
         interviewQa: qa
       };
 
+      if (!aliveRef.current) return;
       onSessionComplete(newSession);
     } catch (caught) {
-      setError(`Could not finish the interview: ${(caught as Error).message}`);
+      if (aliveRef.current) {
+        setError(`Could not finish the interview: ${(caught as Error).message}`);
+      }
     } finally {
       isThinkingRef.current = false;
       setIsThinking(false);
+      endingRef.current = false;
     }
   };
 
   const toggleCamera = async () => {
-    if (cameraEnabled) {
-      await stopRecorder();
-      cameraStreamRef.current?.getTracks().forEach((track) => track.stop());
-      cameraStreamRef.current = null;
-      if (videoRef.current) videoRef.current.srcObject = null;
-      setCameraEnabled(false);
+    if (cameraBusyRef.current) return;
+    if (isListeningRef.current || isThinkingRef.current || finalizingRef.current) {
+      setError('Finish your current answer before changing the camera.');
       return;
     }
+    cameraBusyRef.current = true;
     try {
+      if (cameraEnabled) {
+        await stopAndKeepRecording();
+        cameraStreamRef.current?.getTracks().forEach((track) => track.stop());
+        cameraStreamRef.current = null;
+        if (videoRef.current) videoRef.current.srcObject = null;
+        setCameraEnabled(false);
+        return;
+      }
+
       const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+      if (!aliveRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
       cameraStreamRef.current = stream;
       if (videoRef.current) videoRef.current.srcObject = stream;
       setCameraEnabled(true);
+
+      // Turning the camera on during a live interview must also start
+      // recording; previously video appeared but never reached the saved file.
+      if (phaseRef.current === 'chat' && !recorderRef.current) {
+        const recorder = new SessionRecorder();
+        if (recorder.start(stream)) recorderRef.current = recorder;
+      }
     } catch {
       setError('Camera access was denied. You can continue with voice only.');
+    } finally {
+      cameraBusyRef.current = false;
     }
   };
 

@@ -29,7 +29,10 @@ function readKey(name: string, prefix?: string): string {
   return key;
 }
 
-const apiKey = readKey('GEMINI_API_KEY') || readKey('VITE_GEMINI_API_KEY');
+const apiKey = readKey('GEMINI_API_KEY');
+if (process.env.VITE_GEMINI_API_KEY && !apiKey) {
+  console.warn('[ai] VITE_GEMINI_API_KEY is ignored. Set GEMINI_API_KEY instead.');
+}
 const ai = apiKey ? new GoogleGenAI({ apiKey }) : null;
 
 // OpenRouter keys start with "sk-or-". Placeholders are ignored even when they

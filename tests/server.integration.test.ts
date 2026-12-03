@@ -345,4 +345,15 @@ test('server enforces auth/CORS and reports honest progress stats', async (t) =>
     assert.equal(searchResult.total, 1);
     assert.equal(searchResult.items[0].id, 'wildcard-session');
   }
+
+  const logout = await fetch(`${base}/api/auth/logout`, {
+    method: 'POST',
+    headers: { Cookie: cookie }
+  });
+  assert.equal(logout.status, 200);
+
+  // Logout revokes the token server-side, so a stolen/replayed cookie fails
+  // even though the client still sends it.
+  const revoked = await fetch(`${base}/api/sessions`, { headers: { Cookie: cookie } });
+  assert.equal(revoked.status, 401);
 });

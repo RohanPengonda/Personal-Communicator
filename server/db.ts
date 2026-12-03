@@ -65,6 +65,20 @@ export async function initDatabase() {
     );
   `);
 
+  // Auth state lives in SQLite so logouts revoke cookies and failed-login
+  // lockouts survive a server restart (and work across server processes).
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS auth_sessions (
+      token_id TEXT PRIMARY KEY,
+      expires_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS auth_lockouts (
+      ip TEXT PRIMARY KEY,
+      failures INTEGER NOT NULL,
+      locked_until INTEGER NOT NULL
+    );
+  `);
+
   // Progress and History queries filter/sort by these columns. Without them,
   // every stats request degrades into a full table scan as history grows.
   await db.exec(`
