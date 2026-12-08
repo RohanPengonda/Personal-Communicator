@@ -17,7 +17,7 @@ export function exportTranscript(session: Session) {
     `${session.modeLabel} — ${new Date(session.timestamp).toLocaleString()}`,
     `Score: ${session.score.toFixed(1)}/10`,
     `Prompt: ${session.contextPrompt}`,
-    `Feedback source: ${session.evaluationSource === 'AI' ? 'Gemini AI' : 'Local mock'}`,
+    `Feedback source: ${session.evaluationSource === 'AI' ? 'AI' : 'Local mock'}`,
     '',
     'TRANSCRIPT',
     session.transcript,

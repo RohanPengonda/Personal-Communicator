@@ -37,6 +37,8 @@ const formatBytes = (bytes: number) => {
 
 export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) => {
   const [query, setQuery] = useState<SessionQuery>({ search: '', mode: 'ALL', sortBy: 'date', page: 1, pageSize: 5 });
+  const [searchInput, setSearchInput] = useState('');
+  const [refreshKey, setRefreshKey] = useState(0);
   const [result, setResult] = useState<SessionPage>(EMPTY_PAGE);
   const [storage, setStorage] = useState({ bytes: 0, count: 0, retentionDays: 0 });
   const [requestedId, setRequestedId] = useState<string | null>(null);
@@ -45,15 +47,56 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
   const [notice, setNotice] = useState('');
   const videoRef = React.useRef<HTMLVideoElement | null>(null);
 
+  // Debounce typing so a search does not fire a request per keystroke.
   useEffect(() => {
-    void api.getSessions(query).then(setResult);
-    void api.getStorage().then(setStorage);
-  }, [query]);
+    const id = window.setTimeout(() => {
+      setQuery((current) => {
+        const next = searchInput.trim();
+        if (current.search === next) return current;
+        return { ...current, search: next, page: 1 };
+      });
+    }, 300);
+    return () => window.clearTimeout(id);
+  }, [searchInput]);
 
-  const reload = () => {
-    void api.getSessions(query).then(setResult);
-    void api.getStorage().then(setStorage);
-  };
+  useEffect(() => {
+    const controller = new AbortController();
+    let active = true;
+    void api.getSessions(query, { signal: controller.signal })
+      .then((page) => {
+        // Ignore a slow response that finished after a newer query started.
+        if (active) setResult(page);
+      })
+      .catch((error) => {
+        if ((error as Error)?.name !== 'AbortError') {
+          console.warn('Could not load sessions:', error);
+        }
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [query, refreshKey]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let active = true;
+    void api.getStorage({ signal: controller.signal })
+      .then((info) => {
+        if (active) setStorage(info);
+      })
+      .catch((error) => {
+        if ((error as Error)?.name !== 'AbortError') {
+          console.warn('Could not load storage:', error);
+        }
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [refreshKey]);
+
+  const reload = () => setRefreshKey((value) => value + 1);
 
   const selectedId = useMemo(
     () => requestedId && result.items.some((item) => item.id === requestedId)
@@ -131,8 +174,8 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
             <label className="search-field">
               <Search className="w-4 h-4" />
               <input
-                value={query.search}
-                onChange={(event) => changeQuery({ search: event.target.value })}
+                value={searchInput}
+                onChange={(event) => setSearchInput(event.target.value)}
                 placeholder="Search transcripts"
               />
             </label>
@@ -234,7 +277,7 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
                       selected.evaluationSource === 'AI' ? 'source-badge source-ai' : 'source-badge source-mock'
                     }
                   >
-                    {selected.evaluationSource === 'AI' ? 'Gemini AI feedback' : 'Local mock feedback'}
+                    {selected.evaluationSource === 'AI' ? 'AI feedback' : 'Local mock feedback'}
                   </span>
                 )}
               </div>

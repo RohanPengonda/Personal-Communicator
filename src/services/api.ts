@@ -59,7 +59,10 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
       credentials: 'include',
       headers: { ...options?.headers }
     });
-  } catch {
+  } catch (error) {
+    // Let callers distinguish a real network failure from a deliberately
+    // cancelled/stale request.
+    if ((error as Error)?.name === 'AbortError') throw error;
     throw new ApiError(`Cannot reach the API server at ${API_BASE}. Start the server, then try again.`);
   }
 
@@ -84,6 +87,7 @@ async function requestSafe<T>(path: string, options?: RequestInit): Promise<T | 
   try {
     return await request<T>(path, options);
   } catch (error) {
+    if ((error as Error)?.name === 'AbortError') throw error;
     console.warn(`API request failed: ${path}`, error);
     return null;
   }
@@ -131,8 +135,9 @@ export const api = {
     }
   },
 
-  getSessions: (query: SessionQuery = {}) =>
-    requestSafe<SessionPage>(`/sessions${buildQuery(query)}`).then((page) => page ?? EMPTY_PAGE),
+  getSessions: (query: SessionQuery = {}, options?: { signal?: AbortSignal }) =>
+    requestSafe<SessionPage>(`/sessions${buildQuery(query)}`, { signal: options?.signal })
+      .then((page) => page ?? EMPTY_PAGE),
 
   getSession: (id: string) =>
     requestSafe<Session>(`/sessions/${encodeURIComponent(id)}`),
@@ -168,10 +173,11 @@ export const api = {
     return result.deleted;
   },
 
-  getStorage: () =>
-    requestSafe<{ bytes: number; count: number; retentionDays: number }>('/storage').then(
-      (info) => info ?? { bytes: 0, count: 0, retentionDays: 0 }
-    ),
+  getStorage: (options?: { signal?: AbortSignal }) =>
+    requestSafe<{ bytes: number; count: number; retentionDays: number }>(
+      '/storage',
+      { signal: options?.signal }
+    ).then((info) => info ?? { bytes: 0, count: 0, retentionDays: 0 }),
 
   cleanupRecordings: async () => {
     const result = await request<{ success: boolean; removed: number }>('/recordings/cleanup', {

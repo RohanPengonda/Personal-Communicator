@@ -41,7 +41,7 @@ export const SessionComplete: React.FC<SessionCompleteProps> = ({
             <span
               className={session.evaluationSource === 'AI' ? 'source-badge source-ai' : 'source-badge source-mock'}
             >
-              {session.evaluationSource === 'AI' ? 'Gemini AI feedback' : 'Local mock feedback'}
+              {session.evaluationSource === 'AI' ? 'AI feedback' : 'Local mock feedback'}
             </span>
           )}
         </div>
