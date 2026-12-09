@@ -10,7 +10,7 @@
     "start": "tsx server/index.ts",
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b",
-    "test": "node --import tsx --test tests/aiService.test.ts tests/recordingService.test.ts tests/server.integration.test.ts",
+    "test": "node --import tsx --test tests/aiService.test.ts tests/rateLimit.test.ts tests/recordingService.test.ts tests/server.integration.test.ts",
     "lint": "oxlint",
     "preview": "vite preview"
   },

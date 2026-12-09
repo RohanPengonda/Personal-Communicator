@@ -3,9 +3,12 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import cors from 'cors';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import path from 'path';
-import { existsSync } from 'fs';
-import { mkdir, stat, unlink, writeFile } from 'fs/promises';
+import { createWriteStream, existsSync } from 'fs';
+import { mkdir, rename, stat, unlink } from 'fs/promises';
+import { Transform } from 'stream';
+import { pipeline } from 'stream/promises';
 import { getDb, initDatabase } from './db.ts';
+import { createRateLimiter } from './rateLimit.ts';
 import {
   evaluateSession,
   generateConversationReply,
@@ -47,6 +50,41 @@ const distDir = path.resolve(process.cwd(), 'dist');
 const retentionDays = Number(process.env.RECORDING_RETENTION_DAYS || 30);
 const appPasscode = process.env.APP_PASSCODE || '';
 
+function envInt(name: string, fallback: number): number {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function isLoopbackHost(host: string): boolean {
+  const value = host.trim().toLowerCase();
+  return (
+    value === 'localhost' ||
+    value === '::1' ||
+    value === '[::1]' ||
+    value === '127.0.0.1' ||
+    /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(value)
+  );
+}
+
+// A single recording is capped while it streams to disk; it is never buffered
+// in memory. Requests that exceed the cap are aborted before the disk fills.
+const MAX_RECORDING_BYTES = envInt('RECORDING_MAX_BYTES', 200 * 1024 * 1024);
+const AI_RATE_LIMIT_PER_MIN = envInt('RATE_LIMIT_AI_PER_MIN', 30);
+const UPLOAD_RATE_LIMIT_PER_HOUR = envInt('RATE_LIMIT_UPLOAD_PER_HOUR', 30);
+
+const aiLimiter = createRateLimiter({
+  name: 'ai',
+  windowMs: 60 * 1000,
+  max: AI_RATE_LIMIT_PER_MIN,
+  message: 'Too many AI requests. Wait a moment before trying again.'
+});
+const uploadLimiter = createRateLimiter({
+  name: 'upload',
+  windowMs: 60 * 60 * 1000,
+  max: UPLOAD_RATE_LIMIT_PER_HOUR,
+  message: 'Too many recording uploads. Wait before uploading another recording.'
+});
+
 // Production is served from the same origin, so it needs no CORS entries. In
 // development the Vite app runs on a separate port and must be allowlisted.
 const defaultDevOrigins = 'http://localhost:5173,http://127.0.0.1:5173';
@@ -61,9 +99,41 @@ app.use(cors({
   origin: (origin, callback) => callback(null, !origin || allowedOrigins.has(origin)),
   credentials: true
 }));
-// 2 MB covers long spoken transcripts and full interview Q&A payloads while
-// still bounding memory use. Recording uploads use a separate raw-body route.
-app.use(express.json({ limit: '2mb' }));
+
+// Baseline hardening for every response. The CSP allows the bundled app to run
+// from its own origin, play local/blob media, and call its own API; inline
+// styles are required by React style props. Sensitive API and recording
+// responses are marked no-store so browsers and shared caches never retain
+// transcripts, scores, or video.
+const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "media-src 'self' blob:",
+  "font-src 'self' data:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'none'"
+].join('; ');
+
+app.use((req, res, next) => {
+  res.setHeader('Content-Security-Policy', CONTENT_SECURITY_POLICY);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), display-capture=()');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
+  if (req.path.startsWith('/api') || req.path.startsWith('/recordings')) {
+    res.setHeader('Cache-Control', 'no-store');
+  }
+  if (req.secure) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+  }
+  next();
+});
 
 // Optional single-user gate. The browser never stores or sends the raw
 // passcode: a successful login sets an HttpOnly, SameSite cookie signed by the
@@ -180,6 +250,23 @@ async function clearLockout(ip: string) {
   await database.run('DELETE FROM auth_lockouts WHERE ip = ?', [ip]);
 }
 
+// Auth runs before body parsing so an unauthenticated client cannot force the
+// server to parse a multi-megabyte JSON payload. Login/status/logout stay open;
+// the JSON parser is mounted below so login can still read its small body.
+app.use(['/api', '/recordings'], async (req, res, next) => {
+  try {
+    if (!appPasscode || await isAuthenticated(req)) return next();
+    if (['/auth-status', '/auth/login', '/auth/logout'].includes(req.path)) return next();
+    res.status(401).json({ error: 'Passcode required' });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// 2 MB covers long spoken transcripts and full interview Q&A payloads while
+// still bounding memory use. Recording uploads are streamed to disk below.
+app.use('/api', express.json({ limit: '2mb' }));
+
 app.get('/api/auth-status', async (req, res) => {
   res.json({
     enabled: !!appPasscode,
@@ -243,16 +330,6 @@ app.post('/api/auth/logout', async (req, res) => {
   res.json({ authenticated: false });
 });
 
-app.use(['/api', '/recordings'], async (req, res, next) => {
-  try {
-    if (!appPasscode || await isAuthenticated(req)) return next();
-    if (['/auth-status', '/auth/login', '/auth/logout'].includes(req.path)) return next();
-    res.status(401).json({ error: 'Passcode required' });
-  } catch (error) {
-    next(error);
-  }
-});
-
 app.use('/recordings', express.static(recordingsDir));
 app.use('/recordings', (_req, res) => res.status(404).json({ error: 'Recording not found' }));
 
@@ -309,7 +386,7 @@ function sendAiError(res: Response, error: unknown) {
   });
 }
 
-app.post('/api/evaluate', async (req, res) => {
+app.post('/api/evaluate', aiLimiter, async (req, res) => {
   try {
     res.json(await evaluateSession(validateEvaluationPayload(req.body)));
   } catch (error) {
@@ -317,7 +394,7 @@ app.post('/api/evaluate', async (req, res) => {
   }
 });
 
-app.post('/api/conversation-reply', async (req, res) => {
+app.post('/api/conversation-reply', aiLimiter, async (req, res) => {
   try {
     const payload = validateConversationReplyPayload(req.body);
     const reply = await generateConversationReply(payload.transcript, payload.history);
@@ -327,7 +404,7 @@ app.post('/api/conversation-reply', async (req, res) => {
   }
 });
 
-app.post('/api/interview/start', async (req, res) => {
+app.post('/api/interview/start', aiLimiter, async (req, res) => {
   try {
     res.json(await generateInterviewStart(validateInterviewStartPayload(req.body)));
   } catch (error) {
@@ -335,7 +412,7 @@ app.post('/api/interview/start', async (req, res) => {
   }
 });
 
-app.post('/api/interview/turn', async (req, res) => {
+app.post('/api/interview/turn', aiLimiter, async (req, res) => {
   try {
     res.json(await generateInterviewTurn(validateInterviewTurnPayload(req.body)));
   } catch (error) {
@@ -765,36 +842,79 @@ app.get('/api/recordings/:id/download', (req, res) => {
   res.status(404).json({ error: 'Recording not found' });
 });
 
-app.post(
-  '/api/recordings/:id',
-  express.raw({ type: ['video/*', 'audio/*', 'application/octet-stream'], limit: '200mb' }),
-  async (req, res) => {
-    try {
-      const id = req.params.id;
-      if (!/^[a-zA-Z0-9_-]+$/.test(id) || !Buffer.isBuffer(req.body)) {
-        res.status(400).json({ error: 'Invalid recording payload' });
+app.post('/api/recordings/:id', uploadLimiter, async (req, res) => {
+  const id = String(req.params.id);
+  const contentType = String(req.headers['content-type'] || 'video/webm').toLowerCase();
+  const supported =
+    /^(video|audio)\//.test(contentType) || contentType.startsWith('application/octet-stream');
+  if (!/^[a-zA-Z0-9_-]+$/.test(id) || !supported) {
+    res.status(400).json({ error: 'Invalid recording payload' });
+    return;
+  }
+
+  // Reject oversized declared bodies before creating a file. A chunked client
+  // that omits Content-Length is still bounded by the streaming size guard.
+  const declaredLength = Number(req.headers['content-length']);
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_RECORDING_BYTES) {
+    res.status(413).json({ error: 'Recording is too large.' });
+    return;
+  }
+
+  const extension = contentType.includes('mp4') ? 'mp4' : 'webm';
+  const filename = `${id}.${extension}`;
+  const target = path.join(recordingsDir, filename);
+  const temp = `${target}.${randomBytes(6).toString('hex')}.part`;
+
+  // Stream straight to a temp file instead of buffering up to 200 MB in RAM.
+  // The file is renamed into place only after the whole body is saved.
+  let bytes = 0;
+  let tooLarge = false;
+  const sizeGuard = new Transform({
+    transform(chunk, _encoding, callback) {
+      bytes += chunk.length;
+      if (bytes > MAX_RECORDING_BYTES) {
+        tooLarge = true;
+        callback(new Error('RECORDING_TOO_LARGE'));
         return;
       }
-
-      const contentType = req.headers['content-type'] || 'video/webm';
-      const extension = contentType.includes('mp4') ? 'mp4' : 'webm';
-      const filename = `${id}.${extension}`;
-
-      await mkdir(recordingsDir, { recursive: true });
-      await writeFile(path.join(recordingsDir, filename), req.body);
-      void cleanupExpiredRecordings().catch((error) => {
-        console.warn('Recording cleanup failed:', error);
-      });
-
-      res.json({
-        success: true,
-        url: `${req.protocol}://${req.get('host')}/recordings/${filename}`
-      });
-    } catch (error) {
-      res.status(500).json({ error: (error as Error).message });
+      callback(null, chunk);
     }
+  });
+
+  try {
+    await mkdir(recordingsDir, { recursive: true });
+    await pipeline(req, sizeGuard, createWriteStream(temp, { flags: 'wx' }));
+    if (bytes === 0) {
+      await unlink(temp).catch(() => {});
+      res.status(400).json({ error: 'Recording payload is empty.' });
+      return;
+    }
+    await rename(temp, target);
+  } catch (error) {
+    await unlink(temp).catch(() => {});
+    if (tooLarge) {
+      if (!res.destroyed) {
+        res.setHeader('Connection', 'close');
+        res.status(413).json({ error: 'Recording is too large.' });
+      }
+      return;
+    }
+    if (!req.destroyed && !res.destroyed) {
+      console.error('Recording upload failed:', error);
+      res.status(500).json({ error: 'Could not save the recording.' });
+    }
+    return;
   }
-);
+
+  void cleanupExpiredRecordings().catch((error) => {
+    console.warn('Recording cleanup failed:', error);
+  });
+
+  res.json({
+    success: true,
+    url: `${req.protocol}://${req.get('host')}/recordings/${filename}`
+  });
+});
 
 app.get('/api/conversations', async (_req, res) => {
   try {
@@ -882,6 +1002,28 @@ app.use((error: unknown, _req: Request, res: Response, next: NextFunction) => {
 });
 
 async function start() {
+  const exposed = !isLoopbackHost(HOST);
+  if (exposed && !appPasscode) {
+    if (process.env.ALLOW_INSECURE_REMOTE !== '1') {
+      console.error(
+        `Refusing to start: HOST=${HOST} exposes this app beyond localhost without APP_PASSCODE. ` +
+          'Set APP_PASSCODE, bind HOST=127.0.0.1, or set ALLOW_INSECURE_REMOTE=1 to override.'
+      );
+      process.exitCode = 1;
+      return;
+    }
+    console.warn(
+      `[security] HOST=${HOST} is reachable from the network with no passcode. ` +
+        'Anyone who can reach this port can read History and delete sessions.'
+    );
+  }
+  if (exposed && !trustProxy) {
+    console.warn(
+      `[security] HOST=${HOST} serves plain HTTP. Passcodes, transcripts, and recordings ` +
+        'can be read on the network. Put a TLS proxy in front and set TRUST_PROXY=1.'
+    );
+  }
+
   await mkdir(recordingsDir, { recursive: true });
   await initDatabase();
   const removed = await cleanupExpiredRecordings();

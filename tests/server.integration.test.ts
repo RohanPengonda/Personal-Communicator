@@ -105,6 +105,8 @@ test('server enforces auth/CORS and reports honest progress stats', async (t) =>
       APP_PASSCODE: 'test-pass',
       AUTH_SECRET: 'integration-test-secret',
       CORS_ORIGINS: 'http://localhost:5173',
+      RATE_LIMIT_AI_PER_MIN: '30',
+      RECORDING_MAX_BYTES: '1024',
       GEMINI_API_KEY: '',
       OPENROUTER_API_KEY: ''
     }
@@ -128,6 +130,23 @@ test('server enforces auth/CORS and reports honest progress stats', async (t) =>
   });
   assert.equal(allowed.headers.get('access-control-allow-origin'), 'http://localhost:5173');
   assert.equal(allowed.headers.get('access-control-allow-credentials'), 'true');
+
+  // Security headers are present on API responses, including no-store so
+  // transcripts and scores are never cached by browsers or shared proxies.
+  assert.equal(allowed.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(allowed.headers.get('x-frame-options'), 'DENY');
+  assert.equal(allowed.headers.get('referrer-policy'), 'no-referrer');
+  assert.match(allowed.headers.get('content-security-policy') || '', /default-src 'self'/);
+  assert.equal(allowed.headers.get('cache-control'), 'no-store');
+
+  // Auth runs before JSON parsing: an unauthenticated malformed body is a 401,
+  // not a 400 from the parser.
+  const unauthenticatedMalformed = await fetch(`${base}/api/sessions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{oops'
+  });
+  assert.equal(unauthenticatedMalformed.status, 401);
 
   const locked = await fetch(`${base}/api/sessions`);
   assert.equal(locked.status, 401);
@@ -251,6 +270,8 @@ test('server enforces auth/CORS and reports honest progress stats', async (t) =>
   });
   assert.equal(liveEvaluation.status, 200);
   assert.equal((await liveEvaluation.json()).source, 'MOCK');
+  // Expensive AI routes advertise and enforce a per-client limit.
+  assert.equal(liveEvaluation.headers.get('ratelimit-limit'), '30');
 
   // Without a provider, an interview must fail instead of silently returning a
   // heuristic score that ignores the candidate's answers.
@@ -346,6 +367,46 @@ test('server enforces auth/CORS and reports honest progress stats', async (t) =>
     assert.equal(searchResult.items[0].id, 'wildcard-session');
   }
 
+  // Recordings stream to a temp file and are only renamed into place on
+  // success. Oversized and invalid uploads never leave a partial file behind.
+  const smallRecording = new Uint8Array(256).fill(7);
+  const uploaded = await fetch(`${base}/api/recordings/test-recording`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'video/webm', Cookie: cookie },
+    body: smallRecording
+  });
+  assert.equal(uploaded.status, 200);
+  const uploadedBody = await uploaded.json();
+  assert.match(uploadedBody.url, /\/recordings\/test-recording\.webm$/);
+
+  const played = await fetch(`${base}/recordings/test-recording.webm`, {
+    headers: { Cookie: cookie }
+  });
+  assert.equal(played.status, 200);
+  assert.equal(played.headers.get('cache-control'), 'no-store');
+  assert.equal((await played.arrayBuffer()).byteLength, smallRecording.byteLength);
+
+  const oversized = await fetch(`${base}/api/recordings/too-large`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'video/webm', Cookie: cookie },
+    body: new Uint8Array(2048)
+  });
+  assert.equal(oversized.status, 413);
+
+  const wrongType = await fetch(`${base}/api/recordings/wrong-type`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain', Cookie: cookie },
+    body: 'not a recording'
+  });
+  assert.equal(wrongType.status, 400);
+
+  const emptyRecording = await fetch(`${base}/api/recordings/empty-recording`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'video/webm', Cookie: cookie },
+    body: new Uint8Array(0)
+  });
+  assert.equal(emptyRecording.status, 400);
+
   const logout = await fetch(`${base}/api/auth/logout`, {
     method: 'POST',
     headers: { Cookie: cookie }
@@ -356,4 +417,47 @@ test('server enforces auth/CORS and reports honest progress stats', async (t) =>
   // even though the client still sends it.
   const revoked = await fetch(`${base}/api/sessions`, { headers: { Cookie: cookie } });
   assert.equal(revoked.status, 401);
+});
+
+test('server refuses a network-exposed bind without a passcode', async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), 'cc-server-expose-test-'));
+  const port = await freePort();
+  const stderrChunks: string[] = [];
+
+  const tsxLoader = pathToFileURL(resolve('node_modules/tsx/dist/loader.mjs')).href;
+  const serverEntry = resolve('server/index.ts');
+  const child = spawn(process.execPath, ['--import', tsxLoader, serverEntry], {
+    cwd,
+    stdio: ['ignore', 'ignore', 'pipe'],
+    env: {
+      ...process.env,
+      PORT: String(port),
+      HOST: '0.0.0.0',
+      APP_PASSCODE: '',
+      ALLOW_INSECURE_REMOTE: '',
+      AUTH_SECRET: 'integration-test-secret',
+      GEMINI_API_KEY: '',
+      OPENROUTER_API_KEY: ''
+    }
+  });
+  child.stderr.on('data', (chunk) => stderrChunks.push(String(chunk)));
+
+  t.after(async () => {
+    await stopChild(child);
+    await rm(cwd, { recursive: true, force: true });
+  });
+
+  const exitCode = await new Promise<number | null>((done) => {
+    const timeout = setTimeout(() => {
+      child.kill('SIGKILL');
+      done(null);
+    }, 5000);
+    child.once('exit', (code) => {
+      clearTimeout(timeout);
+      done(code);
+    });
+  });
+
+  assert.equal(exitCode, 1);
+  assert.match(stderrChunks.join(''), /Refusing to start/);
 });
