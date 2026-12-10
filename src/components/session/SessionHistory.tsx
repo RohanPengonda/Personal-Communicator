@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import type { SessionPage, SessionQuery, TrainingMode } from '../../types';
-import { api } from '../../services/api';
+import { api, resolveMediaUrl } from '../../services/api';
 import { exportRecording, exportSessionJson, exportTranscript } from '../../services/exportService';
 import { InterviewReview } from './InterviewReview';
 import {
@@ -283,7 +283,7 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
               </div>
 
               {selected.mediaUrl ? (
-                <video ref={videoRef} className="session-video" controls src={selected.mediaUrl} />
+                <video ref={videoRef} className="session-video" controls src={resolveMediaUrl(selected.mediaUrl)} />
               ) : (
                 <div className="media-empty">
                   <Video className="w-7 h-7" />

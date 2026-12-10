@@ -15,6 +15,16 @@ export const API_BASE =
   import.meta.env.VITE_API_URL ||
   (import.meta.env.DEV ? 'http://localhost:3001/api' : '/api');
 
+// Stored recording URLs are host-independent paths (/recordings/<name>). In
+// dev the page and API are on different ports, so resolve them against the API
+// origin; in production API_BASE is relative and this stays same-origin.
+export function resolveMediaUrl(url?: string): string | undefined {
+  if (!url) return undefined;
+  if (!url.startsWith('/')) return url;
+  const origin = API_BASE.replace(/\/api\/?$/, '');
+  return `${origin}${url}`;
+}
+
 const EMPTY_PAGE: SessionPage = { items: [], total: 0, page: 1, pageSize: 10, pageCount: 1 };
 const emptyBySource = () => ({ AI: { count: 0, average: 0, best: 0 }, MOCK: { count: 0, average: 0, best: 0 } });
 const EMPTY_STATS: ProgressStats = {

@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import Database from 'better-sqlite3-multiple-ciphers';
+import { dataKeyFromPassphrase, deriveSqliteKeyHex } from '../server/dataKey.ts';
 
 async function freePort(): Promise<number> {
   const server = createServer();
@@ -104,6 +106,7 @@ test('server enforces auth/CORS and reports honest progress stats', async (t) =>
       HOST: '127.0.0.1',
       APP_PASSCODE: 'test-pass',
       AUTH_SECRET: 'integration-test-secret',
+      DB_ENCRYPTION_KEY: 'integration-db-key',
       CORS_ORIGINS: 'http://localhost:5173',
       RATE_LIMIT_AI_PER_MIN: '30',
       RECORDING_MAX_BYTES: '1024',
@@ -367,6 +370,46 @@ test('server enforces auth/CORS and reports honest progress stats', async (t) =>
     assert.equal(searchResult.items[0].id, 'wildcard-session');
   }
 
+  // A corrupt JSON column used to make the whole history request throw 500.
+  // Broken rows are now excluded before pagination, and a direct read reports
+  // only that row as unreadable.
+  const dbKey = deriveSqliteKeyHex(dataKeyFromPassphrase('integration-db-key'));
+  const rawDb = new Database(join(cwd, 'communication_agent.db'));
+  rawDb.pragma("cipher = 'sqlcipher'");
+  rawDb.pragma(`key = "x'${dbKey}'"`);
+  try {
+    rawDb.prepare("UPDATE sessions SET replays_json = '{broken' WHERE id = 'old-ai'").run();
+    rawDb.prepare("UPDATE sessions SET metrics_json = '[]' WHERE id = 'after-zero-ai'").run();
+  } finally {
+    rawDb.close();
+  }
+
+  const readableList = await fetch(`${base}/api/sessions?pageSize=100`, {
+    headers: { Cookie: cookie }
+  });
+  assert.equal(readableList.status, 200);
+  const readablePage = await readableList.json();
+  assert.equal(readablePage.total, 5);
+  assert.equal(readablePage.items.length, 5);
+  assert.equal(readablePage.items.some((item: any) => item.id === 'old-ai'), false);
+  assert.equal(readablePage.items.some((item: any) => item.id === 'after-zero-ai'), false);
+
+  const latestWithCorruption = await fetch(`${base}/api/sessions/latest`, {
+    headers: { Cookie: cookie }
+  });
+  assert.equal(latestWithCorruption.status, 200);
+  assert.ok((await latestWithCorruption.json()).LIVE_COACH);
+
+  const statsWithCorruption = await fetch(`${base}/api/sessions/stats`, {
+    headers: { Cookie: cookie }
+  });
+  assert.equal(statsWithCorruption.status, 200);
+
+  const corruptDetail = await fetch(`${base}/api/sessions/old-ai`, {
+    headers: { Cookie: cookie }
+  });
+  assert.equal(corruptDetail.status, 422);
+
   // Recordings stream to a temp file and are only renamed into place on
   // success. Oversized and invalid uploads never leave a partial file behind.
   const smallRecording = new Uint8Array(256).fill(7);
@@ -377,7 +420,9 @@ test('server enforces auth/CORS and reports honest progress stats', async (t) =>
   });
   assert.equal(uploaded.status, 200);
   const uploadedBody = await uploaded.json();
-  assert.match(uploadedBody.url, /\/recordings\/test-recording\.webm$/);
+  // Host-independent URL: a spoofed Host or a proxy/port change cannot poison
+  // the stored path or break playback later.
+  assert.equal(uploadedBody.url, '/recordings/test-recording.webm');
 
   const played = await fetch(`${base}/recordings/test-recording.webm`, {
     headers: { Cookie: cookie }
@@ -385,6 +430,44 @@ test('server enforces auth/CORS and reports honest progress stats', async (t) =>
   assert.equal(played.status, 200);
   assert.equal(played.headers.get('cache-control'), 'no-store');
   assert.equal((await played.arrayBuffer()).byteLength, smallRecording.byteLength);
+
+  // Range playback is served from the encrypted file without loading it whole.
+  const ranged = await fetch(`${base}/recordings/test-recording.webm`, {
+    headers: { Cookie: cookie, Range: 'bytes=10-29' }
+  });
+  assert.equal(ranged.status, 206);
+  assert.equal(
+    ranged.headers.get('content-range'),
+    `bytes 10-29/${smallRecording.byteLength}`
+  );
+  assert.deepEqual(
+    new Uint8Array(await ranged.arrayBuffer()),
+    smallRecording.slice(10, 30)
+  );
+
+  const downloaded = await fetch(`${base}/api/recordings/test-recording/download`, {
+    headers: { Cookie: cookie }
+  });
+  assert.equal(downloaded.status, 200);
+  assert.match(downloaded.headers.get('content-disposition') || '', /attachment/i);
+  assert.deepEqual(new Uint8Array(await downloaded.arrayBuffer()), smallRecording);
+
+  // The database and recording are ciphertext on disk.
+  const dbHeader = (await readFile(join(cwd, 'communication_agent.db'))).subarray(0, 16).toString('latin1');
+  assert.notEqual(dbHeader, 'SQLite format 3\0');
+  const storedRecording = await readFile(join(cwd, 'recordings', 'test-recording.webm'));
+  assert.equal(storedRecording.subarray(0, 5).toString('ascii'), 'PAIC1');
+  assert.notDeepEqual(new Uint8Array(storedRecording), smallRecording);
+
+  // A recording written directly to disk in the old plaintext format is still
+  // served correctly during the transition.
+  await mkdir(join(cwd, 'recordings'), { recursive: true });
+  await writeFile(join(cwd, 'recordings', 'legacy.webm'), smallRecording);
+  const legacy = await fetch(`${base}/recordings/legacy.webm`, {
+    headers: { Cookie: cookie }
+  });
+  assert.equal(legacy.status, 200);
+  assert.deepEqual(new Uint8Array(await legacy.arrayBuffer()), smallRecording);
 
   const oversized = await fetch(`${base}/api/recordings/too-large`, {
     method: 'POST',

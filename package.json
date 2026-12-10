@@ -10,20 +10,19 @@
     "start": "tsx server/index.ts",
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b",
-    "test": "node --import tsx --test tests/aiService.test.ts tests/rateLimit.test.ts tests/recordingService.test.ts tests/server.integration.test.ts",
+    "test": "node --import tsx --test tests/aiService.test.ts tests/dbEncryption.test.ts tests/rateLimit.test.ts tests/recordingService.test.ts tests/server.integration.test.ts",
     "lint": "oxlint",
     "preview": "vite preview"
   },
   "dependencies": {
     "@google/genai": "^2.24.0",
+    "better-sqlite3-multiple-ciphers": "^13.2.0",
     "cors": "^2.8.6",
     "dotenv": "^18.0.4",
     "express": "^5.2.1",
     "lucide-react": "^1.48.0",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
-    "sqlite": "^5.1.1",
-    "sqlite3": "^5.1.7",
     "tsx": "^4.23.15"
   },
   "devDependencies": {

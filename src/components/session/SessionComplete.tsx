@@ -2,6 +2,7 @@ import React, { useRef } from 'react';
 import type { Session } from '../../types';
 import { RotateCcw, CheckCircle2, Target, Download, FileText, FileJson } from 'lucide-react';
 import { exportRecording, exportSessionJson, exportTranscript } from '../../services/exportService';
+import { resolveMediaUrl } from '../../services/api';
 import { InterviewReview } from './InterviewReview';
 
 interface SessionCompleteProps {
@@ -54,7 +55,7 @@ export const SessionComplete: React.FC<SessionCompleteProps> = ({
 
       {session.mediaUrl && (
         <section className="result-replay">
-          <video ref={videoRef} controls src={session.mediaUrl} />
+          <video ref={videoRef} controls src={resolveMediaUrl(session.mediaUrl)} />
           {session.replays.length > 0 && (
             <div className="result-replay-markers">
               <p className="eyebrow">Jump to a moment</p>

@@ -10,6 +10,12 @@ import { pipeline } from 'stream/promises';
 import { getDb, initDatabase } from './db.ts';
 import { createRateLimiter } from './rateLimit.ts';
 import {
+  createRecordingEncryptor,
+  encryptLegacyRecordings,
+  finalizeEncryptedRecording,
+  sendRecordingResponse
+} from './recordingCrypto.ts';
+import {
   evaluateSession,
   generateConversationReply,
   generateInterviewStart,
@@ -330,20 +336,49 @@ app.post('/api/auth/logout', async (req, res) => {
   res.json({ authenticated: false });
 });
 
-app.use('/recordings', express.static(recordingsDir));
+const RECORDING_NAME = /^[a-zA-Z0-9_-]+\.(webm|mp4)$/;
+
+// Recordings are encrypted at rest, so they are served through this route
+// instead of express.static (which would send ciphertext to the browser).
+app.get('/recordings/:filename', async (req, res) => {
+  const filename = String(req.params.filename);
+  if (!RECORDING_NAME.test(filename)) {
+    res.status(400).json({ error: 'Invalid recording name' });
+    return;
+  }
+  const file = path.join(recordingsDir, filename);
+  if (!existsSync(file)) {
+    res.status(404).json({ error: 'Recording not found' });
+    return;
+  }
+  try {
+    await sendRecordingResponse(req, res, file, { download: false });
+  } catch (error) {
+    if (!res.headersSent) {
+      console.error('Recording playback failed:', error);
+      res.status(500).json({ error: 'Could not read the recording.' });
+    } else if (!res.destroyed) {
+      res.destroy(error as Error);
+    }
+  }
+});
 app.use('/recordings', (_req, res) => res.status(404).json({ error: 'Recording not found' }));
 
 function recordingPath(mediaUrl?: string | null): string | null {
   if (!mediaUrl) return null;
-  try {
-    const filename = path.basename(new URL(mediaUrl).pathname);
-    if (/^[a-zA-Z0-9_-]+\.(webm|mp4)$/.test(filename)) {
-      return path.join(recordingsDir, filename);
+  let pathname: string;
+  if (/^https?:\/\//i.test(mediaUrl)) {
+    try {
+      pathname = new URL(mediaUrl).pathname;
+    } catch {
+      return null;
     }
-  } catch {
-    // Ignore malformed URLs from old records.
+  } else {
+    // New rows store a host-independent /recordings/<name> path.
+    pathname = mediaUrl.split('?')[0].split('#')[0];
   }
-  return null;
+  const filename = path.basename(pathname);
+  return RECORDING_NAME.test(filename) ? path.join(recordingsDir, filename) : null;
 }
 
 async function removeRecording(mediaUrl?: string | null) {
@@ -464,6 +499,45 @@ function parseStoredJson<T>(value: unknown, fallback: T): T {
   }
 }
 
+function parseStoredJsonValue(value: unknown): unknown {
+  if (value === null || value === undefined || value === '') return undefined;
+  try {
+    return JSON.parse(String(value));
+  } catch {
+    return undefined;
+  }
+}
+
+function parseStoredArray(value: unknown): unknown[] | null {
+  const parsed = parseStoredJsonValue(value);
+  return Array.isArray(parsed) ? parsed : null;
+}
+
+function parseStoredObject(value: unknown): Record<string, unknown> | null {
+  const parsed = parseStoredJsonValue(value);
+  return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>)
+    : null;
+}
+
+function readableJsonType(column: string, type: 'array' | 'object'): string {
+  // json_type() raises on malformed JSON, so json_valid() guards it. CASE makes
+  // the order explicit: a broken row is excluded instead of erroring the query.
+  return `(CASE WHEN json_valid(${column}) THEN json_type(${column}) = '${type}' ELSE 0 END)`;
+}
+
+// Rows that cannot be mapped are filtered in SQL too, so page totals and the
+// displayed items stay consistent (the alternative is an empty short page).
+const SESSION_READABLE_SQL = [
+  readableJsonType('utterances_json', 'array'),
+  readableJsonType('metrics_json', 'object'),
+  readableJsonType('replays_json', 'array'),
+  readableJsonType('why_coaching_json', 'array'),
+  `(deltas_json IS NULL OR ${readableJsonType('deltas_json', 'object')})`,
+  `(word_timings_json IS NULL OR ${readableJsonType('word_timings_json', 'array')})`,
+  `(interview_qa_json IS NULL OR ${readableJsonType('interview_qa_json', 'array')})`
+].join(' AND ');
+
 function sanitizeDeltas(value: unknown): SessionDelta | undefined {
   const parsed = parseStoredJson<Record<string, unknown>>(value, {});
   if (!parsed || typeof parsed !== 'object') return undefined;
@@ -484,6 +558,14 @@ function sanitizeDeltas(value: unknown): SessionDelta | undefined {
 }
 
 function mapSession(row: any) {
+  const utterances = parseStoredArray(row.utterances_json);
+  const metrics = parseStoredObject(row.metrics_json);
+  const replays = parseStoredArray(row.replays_json);
+  const whyCoaching = parseStoredArray(row.why_coaching_json);
+  // Required JSON columns must survive parsing and have the right shape. A
+  // corrupt row is skipped instead of turning the whole response into a 500.
+  if (!utterances || !metrics || !replays || !whyCoaching) return null;
+
   return {
     id: row.id,
     timestamp: row.timestamp,
@@ -494,19 +576,25 @@ function mapSession(row: any) {
     targetAudience: row.target_audience,
     transcript: row.transcript,
     score: row.score,
-    utterances: JSON.parse(row.utterances_json),
-    metrics: JSON.parse(row.metrics_json),
-    replays: JSON.parse(row.replays_json),
-    whyCoaching: JSON.parse(row.why_coaching_json),
+    utterances,
+    metrics,
+    replays,
+    whyCoaching,
     attemptNumber: row.attempt_number,
     previousAttemptId: row.previous_attempt_id,
-    deltas: row.deltas_json ? JSON.parse(row.deltas_json) : undefined,
+    deltas: sanitizeDeltas(row.deltas_json),
     oneThingToPractice: row.one_thing_to_practice,
     mediaUrl: row.media_url || undefined,
     evaluationSource: row.evaluation_source || undefined,
-    wordTimings: row.word_timings_json ? JSON.parse(row.word_timings_json) : undefined,
-    interviewQa: row.interview_qa_json ? JSON.parse(row.interview_qa_json) : undefined
+    wordTimings: parseStoredArray(row.word_timings_json) ?? undefined,
+    interviewQa: parseStoredArray(row.interview_qa_json) ?? undefined
   };
+}
+
+function mapSessions(rows: any[]) {
+  return rows
+    .map((row) => mapSession(row))
+    .filter((session): session is NonNullable<ReturnType<typeof mapSession>> => session !== null);
 }
 
 app.get('/api/sessions', async (req, res) => {
@@ -538,6 +626,9 @@ app.get('/api/sessions', async (req, res) => {
     if (Number.isFinite(scoreMax)) { clauses.push('score <= ?'); params.push(scoreMax); }
     if (dateFrom) { clauses.push('timestamp >= ?'); params.push(dateFrom); }
     if (dateTo) { clauses.push('timestamp <= ?'); params.push(dateTo); }
+    // Exclude corrupt rows from both the count and the page so pagination stays
+    // honest; mapSessions() is a second guard against unexpected shapes.
+    clauses.push(SESSION_READABLE_SQL);
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
     const order = sortBy === 'score'
       ? 'score DESC, timestamp DESC'
@@ -552,7 +643,7 @@ app.get('/api/sessions', async (req, res) => {
       [...params, pageSize, (page - 1) * pageSize]
     );
     res.json({
-      items: rows.map(mapSession),
+      items: mapSessions(rows),
       total,
       page,
       pageSize,
@@ -567,17 +658,21 @@ app.get('/api/sessions/latest', async (_req, res) => {
   try {
     const database = await getDb();
     // One row per mode, newest first, without loading the whole history.
+    // Corrupt rows are ignored before the row-number step, so a broken newest
+    // row does not hide the newest readable session for that mode.
     const rows = await database.all(`
       SELECT * FROM (
         SELECT s.*, ROW_NUMBER() OVER (
           PARTITION BY s.mode ORDER BY s.timestamp DESC, s.rowid DESC
         ) AS rn
         FROM sessions s
+        WHERE ${SESSION_READABLE_SQL}
       ) WHERE rn = 1
     `);
     const latest: Record<string, any> = {};
     rows.forEach((row: any) => {
-      latest[row.mode] = mapSession(row);
+      const session = mapSession(row);
+      if (session) latest[row.mode] = session;
     });
     res.json(latest);
   } catch (error) {
@@ -718,7 +813,7 @@ app.get('/api/sessions/stats', async (_req, res) => {
 
 app.get('/api/sessions/:id', async (req, res) => {
   try {
-    const id = req.params.id;
+    const id = String(req.params.id);
     if (!/^[a-zA-Z0-9_-]+$/.test(id)) {
       res.status(400).json({ error: 'Invalid session id' });
       return;
@@ -729,7 +824,12 @@ app.get('/api/sessions/:id', async (req, res) => {
       res.status(404).json({ error: 'Session not found' });
       return;
     }
-    res.json(mapSession(row));
+    const session = mapSession(row);
+    if (!session) {
+      res.status(422).json({ error: 'Session data is unreadable.' });
+      return;
+    }
+    res.json(session);
   } catch (error) {
     res.status(500).json({ error: (error as Error).message });
   }
@@ -826,18 +926,29 @@ app.post('/api/recordings/cleanup', async (_req, res) => {
   }
 });
 
-app.get('/api/recordings/:id/download', (req, res) => {
-  const id = req.params.id;
+app.get('/api/recordings/:id/download', async (req, res) => {
+  const id = String(req.params.id);
   if (!/^[a-zA-Z0-9_-]+$/.test(id)) {
     res.status(400).json({ error: 'Invalid recording id' });
     return;
   }
   for (const extension of ['webm', 'mp4']) {
     const file = path.join(recordingsDir, `${id}.${extension}`);
-    if (existsSync(file)) {
-      res.download(file, `${id}.${extension}`);
-      return;
+    if (!existsSync(file)) continue;
+    try {
+      await sendRecordingResponse(req, res, file, {
+        download: true,
+        downloadName: `${id}.${extension}`
+      });
+    } catch (error) {
+      if (!res.headersSent) {
+        console.error('Recording download failed:', error);
+        res.status(500).json({ error: 'Could not read the recording.' });
+      } else if (!res.destroyed) {
+        res.destroy(error as Error);
+      }
     }
+    return;
   }
   res.status(404).json({ error: 'Recording not found' });
 });
@@ -883,12 +994,18 @@ app.post('/api/recordings/:id', uploadLimiter, async (req, res) => {
 
   try {
     await mkdir(recordingsDir, { recursive: true });
-    await pipeline(req, sizeGuard, createWriteStream(temp, { flags: 'wx' }));
+    await pipeline(
+      req,
+      sizeGuard,
+      createRecordingEncryptor(),
+      createWriteStream(temp, { flags: 'wx' })
+    );
     if (bytes === 0) {
       await unlink(temp).catch(() => {});
       res.status(400).json({ error: 'Recording payload is empty.' });
       return;
     }
+    await finalizeEncryptedRecording(temp, bytes);
     await rename(temp, target);
   } catch (error) {
     await unlink(temp).catch(() => {});
@@ -912,7 +1029,7 @@ app.post('/api/recordings/:id', uploadLimiter, async (req, res) => {
 
   res.json({
     success: true,
-    url: `${req.protocol}://${req.get('host')}/recordings/${filename}`
+    url: `/recordings/${filename}`
   });
 });
 
@@ -922,12 +1039,18 @@ app.get('/api/conversations', async (_req, res) => {
     const rows = await database.all(
       'SELECT * FROM conversations ORDER BY updated_at DESC LIMIT 50'
     );
-    res.json(rows.map((row: any) => ({
-      id: row.id,
-      title: row.title,
-      updatedAt: row.updated_at,
-      utterances: JSON.parse(row.utterances_json)
-    })));
+    const conversations = [];
+    for (const row of rows as any[]) {
+      const utterances = parseStoredArray(row.utterances_json);
+      if (!utterances) continue;
+      conversations.push({
+        id: row.id,
+        title: row.title,
+        updatedAt: row.updated_at,
+        utterances
+      });
+    }
+    res.json(conversations);
   } catch (error) {
     res.status(500).json({ error: (error as Error).message });
   }
@@ -1025,6 +1148,13 @@ async function start() {
   }
 
   await mkdir(recordingsDir, { recursive: true });
+  const encryptedRecordings = await encryptLegacyRecordings(recordingsDir).catch((error) => {
+    console.warn('Could not encrypt existing recordings:', error);
+    return 0;
+  });
+  if (encryptedRecordings > 0) {
+    console.log(`Encrypted ${encryptedRecordings} existing recording(s) at rest.`);
+  }
   await initDatabase();
   const removed = await cleanupExpiredRecordings();
   if (removed > 0) console.log(`Removed ${removed} expired recording(s).`);

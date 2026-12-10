@@ -26,6 +26,12 @@ communication_agent.db-wal
 *.db
 *.db-shm
 *.db-wal
+*.enc-tmp
+*.plaintext-backup
+
+# Local data-encryption key generated when DB_ENCRYPTION_KEY is not set.
+# Lose this file and the encrypted database/recordings cannot be read.
+communication_agent.key
 
 # Session video/audio recordings uploaded to the local API
 recordings/
