@@ -18,12 +18,13 @@ export const SessionComplete: React.FC<SessionCompleteProps> = ({
 }) => {
   const metrics = session.metrics;
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
 
   const seekTo = (seconds: number) => {
-    const video = videoRef.current;
-    if (!video) return;
-    video.currentTime = seconds;
-    void video.play().catch(() => {});
+    const media = session.mediaKind === 'audio' ? audioRef.current : videoRef.current;
+    if (!media) return;
+    media.currentTime = seconds;
+    void media.play().catch(() => {});
   };
 
   const formatTime = (seconds: number) => {
@@ -55,7 +56,19 @@ export const SessionComplete: React.FC<SessionCompleteProps> = ({
 
       {session.mediaUrl && (
         <section className="result-replay">
-          <video ref={videoRef} controls src={resolveMediaUrl(session.mediaUrl)} />
+          {session.mediaKind === 'audio' ? (
+            <audio
+              ref={audioRef}
+              controls
+              src={resolveMediaUrl(session.mediaUrl)}
+            />
+          ) : (
+            <video
+              ref={videoRef}
+              controls
+              src={resolveMediaUrl(session.mediaUrl)}
+            />
+          )}
           {session.replays.length > 0 && (
             <div className="result-replay-markers">
               <p className="eyebrow">Jump to a moment</p>
@@ -120,7 +133,7 @@ export const SessionComplete: React.FC<SessionCompleteProps> = ({
               onClick={() => exportRecording(session)}
               className="secondary-button"
             >
-              <Download className="w-4 h-4" /> Video
+              <Download className="w-4 h-4" /> {session.mediaKind === 'audio' ? 'Audio' : 'Video'}
             </button>
           )}
           <button onClick={() => exportTranscript(session)} className="secondary-button">

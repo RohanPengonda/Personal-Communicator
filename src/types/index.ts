@@ -185,6 +185,9 @@ export interface Session {
   deltas?: SessionDelta;
   oneThingToPractice: string;
   mediaUrl?: string;
+  // Recordings made without the camera are audio files. Older rows have no
+  // kind, so the UI treats them as video (the previous behavior).
+  mediaKind?: 'video' | 'audio';
   evaluationSource?: EvaluationSource;
   wordTimings?: WordTiming[];
   interviewQa?: InterviewQa[];

@@ -28,6 +28,7 @@ const MARKER_TYPES = new Set<MarkerType>([
 ]);
 const VERDICTS = new Set<InterviewVerdict>(['strong', 'partial', 'weak']);
 const SOURCES = new Set<EvaluationSource>(['AI', 'MOCK']);
+const MEDIA_KINDS = new Set<NonNullable<Session['mediaKind']>>(['video', 'audio']);
 const SPEAKERS = new Set<Utterance['speaker']>(['USER', 'AI']);
 
 const LIMITS = {
@@ -319,6 +320,14 @@ function validateMediaUrl(value: unknown): string | undefined {
   return url;
 }
 
+function validateMediaKind(value: unknown): Session['mediaKind'] {
+  if (value === undefined || value === null) return undefined;
+  if (!MEDIA_KINDS.has(value as NonNullable<Session['mediaKind']>)) {
+    fail('Media kind must be "video" or "audio"');
+  }
+  return value as NonNullable<Session['mediaKind']>;
+}
+
 export function validateSessionPayload(value: unknown): Session {
   if (!isRecord(value)) fail('Session payload must be an object');
 
@@ -350,6 +359,7 @@ export function validateSessionPayload(value: unknown): Session {
     deltas: validateDeltas(value.deltas),
     oneThingToPractice: requiredString(value, 'oneThingToPractice', 'One thing to practice', LIMITS.prompt),
     mediaUrl: validateMediaUrl(value.mediaUrl),
+    mediaKind: validateMediaKind(value.mediaKind),
     evaluationSource: evaluationSource == null ? undefined : evaluationSource as EvaluationSource,
     wordTimings: validateWordTimings(value.wordTimings),
     interviewQa: validateInterviewQa(value.interviewQa)

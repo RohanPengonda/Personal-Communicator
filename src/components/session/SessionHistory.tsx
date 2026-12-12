@@ -46,6 +46,7 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [notice, setNotice] = useState('');
   const videoRef = React.useRef<HTMLVideoElement | null>(null);
+  const audioRef = React.useRef<HTMLAudioElement | null>(null);
 
   // Debounce typing so a search does not fire a request per keystroke.
   useEffect(() => {
@@ -111,10 +112,10 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
   };
 
   const seekTo = (seconds: number) => {
-    const video = videoRef.current;
-    if (!video) return;
-    video.currentTime = seconds;
-    void video.play().catch(() => {});
+    const media = selected?.mediaKind === 'audio' ? audioRef.current : videoRef.current;
+    if (!media) return;
+    media.currentTime = seconds;
+    void media.play().catch(() => {});
   };
 
   const runDelete = async () => {
@@ -155,7 +156,7 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
         <div>
           <p className="eyebrow">History</p>
           <h1>Review your sessions</h1>
-          <p>Watch your recording, jump to a coaching marker, and read the transcript.</p>
+          <p>Play your recording, jump to a coaching marker, and read the transcript.</p>
           <p className="storage-line">
             {result.total} session{result.total === 1 ? '' : 's'} · {storage.count} recording{storage.count === 1 ? '' : 's'} · {formatBytes(storage.bytes)}
             {storage.retentionDays > 0 && ` · auto-clean after ${storage.retentionDays} days`}
@@ -234,7 +235,9 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
                 <span>{new Date(session.timestamp).toLocaleString()}</span>
                 <span>
                   {session.score.toFixed(1)}/10 · {formatTime(session.durationSeconds)}
-                  {session.mediaUrl ? ' · video' : ''}
+                  {session.mediaUrl
+                    ? ` · ${session.mediaKind === 'audio' ? 'audio' : 'video'}`
+                    : ''}
                 </span>
               </button>
             </div>
@@ -283,11 +286,25 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
               </div>
 
               {selected.mediaUrl ? (
-                <video ref={videoRef} className="session-video" controls src={resolveMediaUrl(selected.mediaUrl)} />
+                selected.mediaKind === 'audio' ? (
+                  <audio
+                    ref={audioRef}
+                    className="session-audio"
+                    controls
+                    src={resolveMediaUrl(selected.mediaUrl)}
+                  />
+                ) : (
+                  <video
+                    ref={videoRef}
+                    className="session-video"
+                    controls
+                    src={resolveMediaUrl(selected.mediaUrl)}
+                  />
+                )
               ) : (
                 <div className="media-empty">
                   <Video className="w-7 h-7" />
-                  <strong>No video for this session</strong>
+                  <strong>No recording for this session</strong>
                   <span>The transcript and coaching notes are still available below.</span>
                 </div>
               )}
@@ -334,7 +351,7 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
               <div className="session-detail-actions">
                 {selected.mediaUrl && (
                   <button onClick={() => exportRecording(selected)} className="secondary-button">
-                    <Download className="w-4 h-4" /> Video
+                    <Download className="w-4 h-4" /> {selected.mediaKind === 'audio' ? 'Audio' : 'Video'}
                   </button>
                 )}
                 <button onClick={() => exportTranscript(selected)} className="secondary-button">

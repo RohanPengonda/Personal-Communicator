@@ -37,6 +37,7 @@ export const SCHEMA_SQL = `
     deltas_json TEXT,
     one_thing_to_practice TEXT NOT NULL,
     media_url TEXT,
+    media_kind TEXT,
     evaluation_source TEXT,
     word_timings_json TEXT,
     interview_qa_json TEXT
@@ -266,6 +267,7 @@ function ensureColumns(raw: RawDatabase) {
   const columns = raw.prepare('PRAGMA table_info(sessions)').all() as Array<{ name: string }>;
   const existing = new Set(columns.map((column) => column.name));
   if (!existing.has('media_url')) raw.exec('ALTER TABLE sessions ADD COLUMN media_url TEXT');
+  if (!existing.has('media_kind')) raw.exec('ALTER TABLE sessions ADD COLUMN media_kind TEXT');
   if (!existing.has('evaluation_source')) raw.exec('ALTER TABLE sessions ADD COLUMN evaluation_source TEXT');
   if (!existing.has('word_timings_json')) raw.exec('ALTER TABLE sessions ADD COLUMN word_timings_json TEXT');
   if (!existing.has('interview_qa_json')) raw.exec('ALTER TABLE sessions ADD COLUMN interview_qa_json TEXT');

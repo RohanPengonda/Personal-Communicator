@@ -585,6 +585,7 @@ function mapSession(row: any) {
     deltas: sanitizeDeltas(row.deltas_json),
     oneThingToPractice: row.one_thing_to_practice,
     mediaUrl: row.media_url || undefined,
+    mediaKind: row.media_kind === 'audio' || row.media_kind === 'video' ? row.media_kind : undefined,
     evaluationSource: row.evaluation_source || undefined,
     wordTimings: parseStoredArray(row.word_timings_json) ?? undefined,
     interviewQa: parseStoredArray(row.interview_qa_json) ?? undefined
@@ -844,8 +845,8 @@ app.post('/api/sessions', async (req, res) => {
         id, timestamp, mode, mode_label, duration_seconds, context_prompt, target_audience,
         transcript, score, utterances_json, metrics_json, replays_json, why_coaching_json,
         attempt_number, previous_attempt_id, deltas_json, one_thing_to_practice, media_url,
-        evaluation_source, word_timings_json, interview_qa_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        media_kind, evaluation_source, word_timings_json, interview_qa_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `, [
       session.id,
       session.timestamp,
@@ -865,6 +866,7 @@ app.post('/api/sessions', async (req, res) => {
       session.deltas ? JSON.stringify(session.deltas) : null,
       session.oneThingToPractice,
       session.mediaUrl || null,
+      session.mediaKind || null,
       session.evaluationSource || null,
       session.wordTimings ? JSON.stringify(session.wordTimings) : null,
       session.interviewQa ? JSON.stringify(session.interviewQa) : null

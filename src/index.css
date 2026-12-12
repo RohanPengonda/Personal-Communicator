@@ -1106,6 +1106,11 @@ body {
   background: #172127;
 }
 
+.result-replay audio {
+  width: 100%;
+  align-self: center;
+}
+
 .result-replay-markers > div {
   display: grid;
   gap: 8px;
@@ -1191,6 +1196,11 @@ body {
   max-height: 420px;
   border-radius: 12px;
   background: #172127;
+}
+
+.session-audio {
+  width: 100%;
+  border-radius: 12px;
 }
 
 .media-empty {

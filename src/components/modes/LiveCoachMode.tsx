@@ -34,6 +34,7 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
   const speechTrackerRef = useRef<SpeechTracker | null>(null);
   const wordTimingsRef = useRef<WordTiming[]>([]);
   const timerRef = useRef<number | null>(null);
+  const mediaKindRef = useRef<'video' | 'audio'>('audio');
 
   const stopRecorder = useCallback(async () => {
     const recorder = recorderRef.current;
@@ -151,6 +152,10 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
       return;
     }
 
+    // Remember whether this take actually has a picture, so an audio-only
+    // session is saved and labeled as audio instead of pretending to be video.
+    mediaKindRef.current = stream.getVideoTracks().length > 0 ? 'video' : 'audio';
+
     const recorder = new SessionRecorder();
     if (recorder.start(stream)) recorderRef.current = recorder;
 
@@ -194,8 +199,10 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
     stopTimer();
     await stopTracker();
     const recording = await stopRecorder();
-    const keepStream = !!streamRef.current?.getVideoTracks().length;
-    if (!keepStream) releaseStream();
+    // The session is over: release the camera/microphone immediately instead of
+    // leaving the camera light on while the evaluation and upload run.
+    releaseStream();
+    setCameraActive(false);
     const sessionId = `sess-${crypto.randomUUID()}`;
 
     const finalTranscript = (transcript + ' ' + interimText).trim();
@@ -225,7 +232,7 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
         mediaUrl = await api.uploadRecording(sessionId, recording);
       } catch (error) {
         console.warn('Recording upload failed:', error);
-        setWarning('The video could not be uploaded. The session will still be saved without it.');
+        setWarning('The recording could not be uploaded. The session will still be saved without it.');
       }
     }
 
@@ -257,6 +264,7 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
       deltas: evalResult.deltas,
       oneThingToPractice: evalResult.oneThingToPractice,
       mediaUrl,
+      mediaKind: recording ? mediaKindRef.current : undefined,
       evaluationSource: evalResult.source,
       wordTimings
     };

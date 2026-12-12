@@ -183,7 +183,11 @@ test('server enforces auth/CORS and reports honest progress stats', async (t) =>
     sessionFixture('zero-ai', new Date(Date.now() - 6 * day).toISOString(), 0, 'AI'),
     sessionFixture('after-zero-ai', new Date(Date.now() - 5 * day).toISOString(), 5, 'AI'),
     sessionFixture('recent-ai', new Date(Date.now() - 2 * day).toISOString(), 6, 'AI'),
-    sessionFixture('recent-mock', new Date(Date.now() - 1 * day).toISOString(), 10, 'MOCK')
+    {
+      ...sessionFixture('recent-mock', new Date(Date.now() - 1 * day).toISOString(), 10, 'MOCK'),
+      mediaUrl: '/recordings/recent-mock.webm',
+      mediaKind: 'audio'
+    }
   ];
   for (const session of sessions) {
     const saved = await fetch(`${base}/api/sessions`, {
@@ -226,6 +230,20 @@ test('server enforces auth/CORS and reports honest progress stats', async (t) =>
     body: JSON.stringify({ id: 'bad id', timestamp: 'not-a-date', mode: 'NOPE' })
   });
   assert.equal(invalidSession.status, 400);
+
+  // Audio-only sessions must round-trip their kind so history does not label
+  // them as video; an unknown kind is rejected instead of being stored.
+  const audioDetail = await fetch(`${base}/api/sessions/recent-mock`, { headers: { Cookie: cookie } });
+  assert.equal(audioDetail.status, 200);
+  const audioSession = await audioDetail.json();
+  assert.equal(audioSession.mediaKind, 'audio');
+
+  const invalidMediaKind = await fetch(`${base}/api/sessions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ ...sessionFixture('bad-media-kind', new Date().toISOString(), 5, 'MOCK'), mediaKind: 'hologram' })
+  });
+  assert.equal(invalidMediaKind.status, 400);
 
   const malformedJson = await fetch(`${base}/api/sessions`, {
     method: 'POST',

@@ -90,6 +90,7 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
   const cameraStreamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<SessionRecorder | null>(null);
   const recordedSegmentsRef = useRef<Blob[]>([]);
+  const mediaKindRef = useRef<'video' | 'audio'>('audio');
   const endingRef = useRef(false);
   const aliveRef = useRef(true);
   const cameraBusyRef = useRef(false);
@@ -131,6 +132,13 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
     const stopped = await stopRecorder();
     if (stopped && stopped.size > 0) recordedSegmentsRef.current.push(stopped);
   }, [stopRecorder]);
+
+  const releaseCamera = useCallback(() => {
+    cameraStreamRef.current?.getTracks().forEach((track) => track.stop());
+    cameraStreamRef.current = null;
+    if (videoRef.current) videoRef.current.srcObject = null;
+    setCameraEnabled(false);
+  }, []);
 
   useEffect(() => {
     phaseRef.current = phase;
@@ -375,6 +383,7 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
 
     setError('');
     recordedSegmentsRef.current = [];
+    mediaKindRef.current = 'audio';
     endingRef.current = false;
     roleRef.current = role;
     setInterviewRole(role);
@@ -402,13 +411,19 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
       // already be running if the camera was switched on during this await.
       if (cameraStreamRef.current && !recorderRef.current) {
         const recorder = new SessionRecorder();
-        if (recorder.start(cameraStreamRef.current)) recorderRef.current = recorder;
+        if (recorder.start(cameraStreamRef.current)) {
+          recorderRef.current = recorder;
+          mediaKindRef.current = cameraStreamRef.current.getVideoTracks().length ? 'video' : 'audio';
+        }
       }
 
       appendQuestion(result.question, false);
       speak(result.question);
     } catch (caught) {
       await stopRecorder();
+      // The setup screen has no camera preview, so leaving the stream live
+      // would keep the camera light on with nothing visible.
+      releaseCamera();
       if (aliveRef.current) {
         setError(`Could not start the interview: ${(caught as Error).message}`);
         phaseRef.current = 'setup';
@@ -448,6 +463,9 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
     // camera/microphone recording in the background. Segments are kept so a
     // retry after an AI failure can still upload the video.
     await stopAndKeepRecording();
+    // Ending the interview must also release the camera; otherwise the camera
+    // light stays on for the whole evaluation and upload.
+    releaseCamera();
 
     isThinkingRef.current = true;
     setIsThinking(true);
@@ -479,7 +497,7 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
         } catch (error) {
           console.warn('Recording upload failed:', error);
           if (aliveRef.current) {
-            setError('The video could not be uploaded. The session will still be saved without it.');
+            setError('The recording could not be uploaded. The session will still be saved without it.');
           }
         }
       }
@@ -512,6 +530,7 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
         deltas: evalResult.deltas,
         oneThingToPractice: evalResult.oneThingToPractice,
         mediaUrl,
+        mediaKind: recording ? mediaKindRef.current : undefined,
         evaluationSource: evalResult.source,
         interviewQa: qa
       };
@@ -559,7 +578,10 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
       // recording; previously video appeared but never reached the saved file.
       if (phaseRef.current === 'chat' && !recorderRef.current) {
         const recorder = new SessionRecorder();
-        if (recorder.start(stream)) recorderRef.current = recorder;
+        if (recorder.start(stream)) {
+          recorderRef.current = recorder;
+          mediaKindRef.current = stream.getVideoTracks().length ? 'video' : 'audio';
+        }
       }
     } catch {
       setError('Camera access was denied. You can continue with voice only.');
