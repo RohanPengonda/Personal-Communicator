@@ -54,27 +54,35 @@ export const SessionComplete: React.FC<SessionCompleteProps> = ({
         </div>
       </header>
 
-      {session.mediaUrl && (
-        <section className="result-replay">
-          {session.mediaKind === 'audio' ? (
-            <audio
-              ref={audioRef}
-              controls
-              src={resolveMediaUrl(session.mediaUrl)}
-            />
-          ) : (
-            <video
-              ref={videoRef}
-              controls
-              src={resolveMediaUrl(session.mediaUrl)}
-            />
+      {(session.mediaUrl || session.replays.length > 0) && (
+        <section className={session.mediaUrl ? 'result-replay' : 'result-replay result-replay-single'}>
+          {session.mediaUrl && (
+            session.mediaKind === 'audio' ? (
+              <audio
+                ref={audioRef}
+                controls
+                src={resolveMediaUrl(session.mediaUrl)}
+              />
+            ) : (
+              <video
+                ref={videoRef}
+                controls
+                src={resolveMediaUrl(session.mediaUrl)}
+              />
+            )
           )}
           {session.replays.length > 0 && (
             <div className="result-replay-markers">
-              <p className="eyebrow">Jump to a moment</p>
+              <p className="eyebrow">
+                {session.mediaUrl ? 'Jump to a moment' : 'Coaching moments'}
+              </p>
               <div>
                 {session.replays.map((marker) => (
-                  <button key={marker.id} onClick={() => seekTo(marker.timestampSeconds)}>
+                  <button
+                    key={marker.id}
+                    onClick={() => seekTo(marker.timestampSeconds)}
+                    disabled={!session.mediaUrl}
+                  >
                     <span>{formatTime(marker.timestampSeconds)}</span>
                     <strong>{marker.label}</strong>
                   </button>
@@ -114,13 +122,23 @@ export const SessionComplete: React.FC<SessionCompleteProps> = ({
             <CheckCircle2 className="w-5 h-5" />
             <span>Coach feedback</span>
           </div>
-          {session.whyCoaching.slice(0, 2).map((card) => (
+          {session.whyCoaching.map((card) => (
             <article key={card.id}>
               <strong>{card.principle}</strong>
               <p>{card.observation}</p>
               <p>{card.exemplarReframing}</p>
             </article>
           ))}
+        </section>
+      )}
+
+      {session.transcript && (
+        <section className="result-coaching">
+          <div className="result-section-title">
+            <FileText className="w-5 h-5" />
+            <span>Transcript</span>
+          </div>
+          <p className="session-transcript">{session.transcript}</p>
         </section>
       )}
 

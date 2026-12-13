@@ -24,6 +24,22 @@ export function exportTranscript(session: Session) {
     ''
   ];
 
+  if (session.interviewQa?.length) {
+    lines.push('INTERVIEW Q&A');
+    session.interviewQa.forEach((item, index) => {
+      lines.push(`${index + 1}. ${item.question}`);
+      lines.push(`Your answer: ${item.answer}`);
+      lines.push(`Verdict: ${item.verdict} · Score: ${item.score.toFixed(1)}/10`);
+      lines.push(`Feedback: ${item.feedback}`);
+      lines.push(`Strong answer: ${item.modelAnswer}`);
+      if (item.sources?.length) {
+        lines.push('Sources:');
+        item.sources.forEach((source) => lines.push(`- ${source.title} — ${source.uri}`));
+      }
+      lines.push('');
+    });
+  }
+
   if (session.replays.length > 0) {
     lines.push('COACHING MARKERS');
     session.replays.forEach((marker) => {

@@ -1111,6 +1111,10 @@ body {
   align-self: center;
 }
 
+.result-replay-single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .result-replay-markers > div {
   display: grid;
   gap: 8px;
@@ -1127,6 +1131,11 @@ body {
   background: #f8f7f2;
   cursor: pointer;
   text-align: left;
+}
+
+.result-replay-markers button:disabled {
+  cursor: default;
+  opacity: 0.75;
 }
 
 .result-replay-markers button span {
