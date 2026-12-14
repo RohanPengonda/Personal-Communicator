@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { SessionPage, SessionQuery, TrainingMode } from '../../types';
 import { api, resolveMediaUrl } from '../../services/api';
 import { exportRecording, exportSessionJson, exportTranscript } from '../../services/exportService';
@@ -45,8 +45,13 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
   const [checked, setChecked] = useState<string[]>([]);
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [notice, setNotice] = useState('');
-  const videoRef = React.useRef<HTMLVideoElement | null>(null);
-  const audioRef = React.useRef<HTMLAudioElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const cancelDeleteRef = useRef<HTMLButtonElement | null>(null);
+  const confirmRef = useRef<HTMLDivElement | null>(null);
+  const restoreFocusRef = useRef<HTMLElement | null>(null);
+  const confirmTitleId = 'delete-confirm-title';
+  const confirmBodyId = 'delete-confirm-body';
 
   // Debounce typing so a search does not fire a request per keystroke.
   useEffect(() => {
@@ -54,6 +59,7 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
       setQuery((current) => {
         const next = searchInput.trim();
         if (current.search === next) return current;
+        setChecked([]);
         return { ...current, search: next, page: 1 };
       });
     }, 300);
@@ -66,7 +72,13 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
     void api.getSessions(query, { signal: controller.signal })
       .then((page) => {
         // Ignore a slow response that finished after a newer query started.
-        if (active) setResult(page);
+        if (active) {
+          setResult(page);
+          // Deleting the last item on the last page can leave an empty page.
+          if (page.items.length === 0 && page.page > 1 && page.total > 0) {
+            setQuery((current) => ({ ...current, page: page.page - 1 }));
+          }
+        }
       })
       .catch((error) => {
         if ((error as Error)?.name !== 'AbortError') {
@@ -108,6 +120,8 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
   const selected = result.items.find((item) => item.id === selectedId) ?? null;
 
   const changeQuery = (changes: Partial<SessionQuery>) => {
+    // Clear hidden selections when the visible list changes.
+    setChecked([]);
     setQuery((current) => ({ ...current, ...changes, page: changes.page ?? 1 }));
   };
 
@@ -128,7 +142,7 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
     } catch (error) {
       setNotice(`Could not delete ${ids.length === 1 ? 'session' : 'sessions'}: ${(error as Error).message}`);
     } finally {
-      setConfirm(null);
+      closeConfirm();
       setChecked((current) => current.filter((id) => !ids.includes(id)));
       reload();
     }
@@ -143,6 +157,56 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
     }
     reload();
   };
+
+  const openConfirm = (next: ConfirmState) => {
+    restoreFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setConfirm(next);
+  };
+
+  const closeConfirm = () => {
+    setConfirm(null);
+    window.requestAnimationFrame(() => restoreFocusRef.current?.focus());
+  };
+
+  useEffect(() => {
+    if (!confirm) return;
+    const dialog = confirmRef.current;
+    const focusable = () =>
+      Array.from(
+        dialog?.querySelectorAll<HTMLElement>('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])') ?? []
+      ).filter((node) => !node.hasAttribute('disabled'));
+
+    window.requestAnimationFrame(() => {
+      (cancelDeleteRef.current ?? focusable()[0])?.focus();
+    });
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        closeConfirm();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const items = focusable();
+      if (!items.length) {
+        event.preventDefault();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = document.activeElement;
+      if (event.shiftKey && active === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [confirm]);
 
   const toggleChecked = (id: string) => {
     setChecked((current) => current.includes(id)
@@ -205,7 +269,7 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
             <div className="bulk-bar">
               <span>{checked.length} selected</span>
               <button
-                onClick={() => setConfirm({
+                onClick={() => openConfirm({
                   ids: checked,
                   title: `Delete ${checked.length} sessions?`,
                   body: 'Their recordings will be removed too. This cannot be undone.'
@@ -361,7 +425,7 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
                   <FileJson className="w-4 h-4" /> JSON
                 </button>
                 <button
-                  onClick={() => setConfirm({
+                  onClick={() => openConfirm({
                     ids: [selected.id],
                     title: 'Delete this session?',
                     body: 'Its recording, transcript and feedback will be removed. This cannot be undone.'
@@ -380,12 +444,20 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
       </div>
 
       {confirm && (
-        <div className="modal-backdrop" onClick={() => setConfirm(null)}>
-          <div className="confirm-modal" onClick={(event) => event.stopPropagation()}>
-            <h2>{confirm.title}</h2>
-            <p>{confirm.body}</p>
+        <div className="modal-backdrop" onClick={closeConfirm}>
+          <div
+            ref={confirmRef}
+            className="confirm-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={confirmTitleId}
+            aria-describedby={confirmBodyId}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <h2 id={confirmTitleId}>{confirm.title}</h2>
+            <p id={confirmBodyId}>{confirm.body}</p>
             <div className="confirm-actions">
-              <button onClick={() => setConfirm(null)} className="secondary-button">Cancel</button>
+              <button ref={cancelDeleteRef} onClick={closeConfirm} className="secondary-button">Cancel</button>
               <button onClick={() => void runDelete()} className="secondary-button danger-button">Delete</button>
             </div>
           </div>
