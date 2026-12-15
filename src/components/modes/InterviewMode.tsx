@@ -74,6 +74,7 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
   const [interviewRole, setInterviewRole] = useState(selectedRole);
   const [isListening, setIsListening] = useState(false);
   const [isThinking, setIsThinking] = useState(false);
+  const requestAbortRef = useRef<AbortController | null>(null);
   const [liveTranscript, setLiveTranscript] = useState('');
   const [volume, setVolume] = useState(0);
   const [cameraEnabled, setCameraEnabled] = useState(false);
@@ -169,6 +170,7 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
       speechIdRef.current += 1;
       speakingRef.current = false;
       window.speechSynthesis?.cancel();
+      requestAbortRef.current?.abort();
     };
   }, [stopRecorder]);
 
@@ -310,6 +312,8 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
     appendChat({ kind: 'answer', text: transcript });
     isThinkingRef.current = true;
     setIsThinking(true);
+    const controller = new AbortController();
+    requestAbortRef.current = controller;
 
     try {
       const history = chatRef.current.map((item) => ({
@@ -325,7 +329,7 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
         customQuestions: customQuestionsRef.current,
         askedQuestions: askedQuestionsRef.current,
         isFollowUp: currentIsFollowUpRef.current
-      });
+      }, controller.signal);
 
       // The user may have ended the interview or left the page while this
       // request was in flight. Do not append a stale question or speak it.
@@ -358,10 +362,12 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
       // feedback card; reading it aloud made every turn feel like a lecture.
       speak(`${result.feedback} ${nextQuestion}`);
     } catch (caught) {
+      if (caught instanceof DOMException && caught.name === 'AbortError') return;
       if (aliveRef.current) {
         setError(`Interview reply failed: ${(caught as Error).message}`);
       }
     } finally {
+      if (requestAbortRef.current === controller) requestAbortRef.current = null;
       isThinkingRef.current = false;
       setIsThinking(false);
       finalizingRef.current = false;
@@ -400,9 +406,11 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
     setPhase('chat');
     isThinkingRef.current = true;
     setIsThinking(true);
+    const controller = new AbortController();
+    requestAbortRef.current = controller;
 
     try {
-      const result = await startInterview({ role, customQuestions });
+      const result = await startInterview({ role, customQuestions }, controller.signal);
 
       if (!aliveRef.current) return;
 
@@ -420,6 +428,15 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
       appendQuestion(result.question, false);
       speak(result.question);
     } catch (caught) {
+      if (caught instanceof DOMException && caught.name === 'AbortError') {
+        await stopRecorder();
+        releaseCamera();
+        if (aliveRef.current) {
+          phaseRef.current = 'setup';
+          setPhase('setup');
+        }
+        return;
+      }
       await stopRecorder();
       // The setup screen has no camera preview, so leaving the stream live
       // would keep the camera light on with nothing visible.
@@ -430,6 +447,7 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
         setPhase('setup');
       }
     } finally {
+      if (requestAbortRef.current === controller) requestAbortRef.current = null;
       isThinkingRef.current = false;
       setIsThinking(false);
     }
@@ -469,6 +487,8 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
 
     isThinkingRef.current = true;
     setIsThinking(true);
+    const controller = new AbortController();
+    requestAbortRef.current = controller;
 
     try {
       const transcript = qa
@@ -483,7 +503,7 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
         transcript,
         durationSeconds,
         previousAttemptSession
-      });
+      }, controller.signal);
 
       if (!aliveRef.current) return;
 
@@ -538,10 +558,12 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
       if (!aliveRef.current) return;
       onSessionComplete(newSession);
     } catch (caught) {
+      if (caught instanceof DOMException && caught.name === 'AbortError') return;
       if (aliveRef.current) {
         setError(`Could not finish the interview: ${(caught as Error).message}`);
       }
     } finally {
+      if (requestAbortRef.current === controller) requestAbortRef.current = null;
       isThinkingRef.current = false;
       setIsThinking(false);
       endingRef.current = false;
@@ -756,8 +778,13 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
                   {voiceEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
                   Voice
                 </button>
+                {isThinking && (
+                  <button onClick={() => requestAbortRef.current?.abort()} className="secondary-button">
+                    Cancel
+                  </button>
+                )}
                 <button onClick={() => void handleEnd()} className="stop-action" disabled={isThinking}>
-                  <Square className="w-4 h-4" /> End &amp; save
+                  <Square className="w-4 h-4" /> {isThinking ? 'Working?' : 'End & save'}
                 </button>
               </div>
             </div>

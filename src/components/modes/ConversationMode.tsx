@@ -24,6 +24,7 @@ export const ConversationMode: React.FC<Props> = ({ onSessionComplete, previousA
   const [utterances, setUtterances] = useState<Utterance[]>(() => [createInitialMessage()]);
   const [liveTranscript, setLiveTranscript] = useState('');
   const [isThinking, setIsThinking] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState(false);
   const [isListening, setIsListening] = useState(false);
@@ -44,6 +45,8 @@ export const ConversationMode: React.FC<Props> = ({ onSessionComplete, previousA
   const bottomRef = useRef<HTMLDivElement>(null);
   const wordTimingsRef = useRef<WordTiming[]>([]);
   const conversationStartedAtRef = useRef(now());
+  const replyAbortRef = useRef<AbortController | null>(null);
+  const saveAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     api.getConversations().then(setConversations);
@@ -63,6 +66,8 @@ export const ConversationMode: React.FC<Props> = ({ onSessionComplete, previousA
     isListeningRef.current = false;
     speakingRef.current = false;
     window.speechSynthesis?.cancel();
+    replyAbortRef.current?.abort();
+    saveAbortRef.current?.abort();
   }, []);
 
   const applyUtterances = (next: Utterance[]) => {
@@ -151,6 +156,7 @@ export const ConversationMode: React.FC<Props> = ({ onSessionComplete, previousA
     setLiveTranscript('');
     isThinkingRef.current = true;
     setIsThinking(true);
+    replyAbortRef.current?.abort();
 
     const userUtterance: Utterance = {
       id: createId('u'),
@@ -161,8 +167,10 @@ export const ConversationMode: React.FC<Props> = ({ onSessionComplete, previousA
     const withUser = [...utterancesRef.current, userUtterance];
     applyUtterances(withUser);
 
+    const controller = new AbortController();
+    replyAbortRef.current = controller;
     try {
-      const reply = await generateConversationReply(cleanText, withUser);
+      const reply = await generateConversationReply(cleanText, withUser, controller.signal);
       if (conversationVersionRef.current !== version) return;
       const aiUtterance: Utterance = {
         id: createId('a'),
@@ -177,9 +185,11 @@ export const ConversationMode: React.FC<Props> = ({ onSessionComplete, previousA
       speak(reply);
       void persistConversation(withReply);
     } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return;
       console.warn('Conversation reply failed:', error);
       setVoiceError('The coach could not reply. Check the server, then speak again.');
     } finally {
+      if (replyAbortRef.current === controller) replyAbortRef.current = null;
       if (conversationVersionRef.current === version) {
         isThinkingRef.current = false;
         setIsThinking(false);
@@ -381,6 +391,9 @@ export const ConversationMode: React.FC<Props> = ({ onSessionComplete, previousA
     const startedAt = firstMessage ? new Date(firstMessage.timestamp).getTime() : now();
     const durationSeconds = Math.max(1, Math.round((now() - startedAt) / 1000));
 
+    setIsSaving(true);
+    const controller = new AbortController();
+    saveAbortRef.current = controller;
     try {
       const result = await evaluateSession({
         mode: 'CONVERSATION' as TrainingMode,
@@ -389,7 +402,7 @@ export const ConversationMode: React.FC<Props> = ({ onSessionComplete, previousA
         durationSeconds,
         wordTimings: wordTimingsRef.current,
         previousAttemptSession
-      });
+      }, controller.signal);
       onSessionComplete({
         id: `sess-${crypto.randomUUID()}`,
         timestamp: new Date().toISOString(),
@@ -411,8 +424,12 @@ export const ConversationMode: React.FC<Props> = ({ onSessionComplete, previousA
         wordTimings: wordTimingsRef.current
       });
     } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return;
       console.warn('Conversation evaluation failed:', error);
       setSaveError('This conversation could not be evaluated. Try again.');
+    } finally {
+      if (saveAbortRef.current === controller) saveAbortRef.current = null;
+      setIsSaving(false);
     }
   };
 
@@ -510,14 +527,29 @@ export const ConversationMode: React.FC<Props> = ({ onSessionComplete, previousA
           <div className="voice-status" role="status" aria-live="polite">
             {isThinking
               ? 'Coach is thinking...'
-              : isSpeaking
-                ? 'Coach is speaking...'
-                : isListening
-                  ? 'Listening. Speak now.'
-                  : voiceEnabled
-                    ? 'Voice mode is on. Tap the mic to stop.'
-                    : 'Voice mode is off. Tap the mic and allow microphone access to speak.'}
+              : isSaving
+                ? 'Analyzing conversation...'
+                : isSpeaking
+                  ? 'Coach is speaking...'
+                  : isListening
+                    ? 'Listening. Speak now.'
+                    : voiceEnabled
+                      ? 'Voice mode is on. Tap the mic to stop.'
+                      : 'Voice mode is off. Tap the mic and allow microphone access to speak.'}
           </div>
+          {isThinking && (
+            <button className="secondary-button" onClick={() => replyAbortRef.current?.abort()}>
+              Cancel
+            </button>
+          )}
+          <button className="secondary-button" onClick={() => void finishConversation()} disabled={isSaving}>
+            {isSaving ? 'Analyzing...' : 'End conversation'}
+          </button>
+          {isSaving && (
+            <button className="secondary-button" onClick={() => saveAbortRef.current?.abort()}>
+              Cancel
+            </button>
+          )}
         </div>
       </section>
     </div>

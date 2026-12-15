@@ -35,22 +35,54 @@ export interface EvaluationResult {
   source: 'AI' | 'MOCK';
 }
 
-async function post<T>(path: string, body: unknown): Promise<T> {
+function createRequestSignal(signal?: AbortSignal): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(new DOMException('Request timed out', 'TimeoutError')), REQUEST_TIMEOUT_MS);
+
+  const onAbort = () => {
+    const reason = signal?.reason;
+    controller.abort(reason instanceof DOMException ? reason : new DOMException('Request cancelled', 'AbortError'));
+  };
+
+  if (signal) {
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  }
+
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timeout);
+      signal?.removeEventListener('abort', onAbort);
+    }
+  };
+}
+
+async function post<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
   let response: Response;
+  const request = createRequestSignal(signal);
   try {
     response = await fetch(`${API_BASE}${path}`, {
       method: 'POST',
       credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+      signal: request.signal
     });
   } catch (error) {
+    if (signal?.aborted) {
+      throw new DOMException('Request cancelled', 'AbortError');
+    }
     const message = error instanceof Error ? `${error.name} ${error.message}` : String(error);
-    if (/timeout|abort/i.test(message)) {
+    if (/timeout|timed out/i.test(message) || (error instanceof DOMException && error.name === 'TimeoutError')) {
+      throw new Error('The AI request timed out. Try again, or check the AI provider in Settings.');
+    }
+    if (error instanceof DOMException && error.name === 'AbortError') {
       throw new Error('The AI request timed out. Try again, or check the AI provider in Settings.');
     }
     throw new Error(`Cannot reach the API server at ${API_BASE}. Start the server, then try again.`);
+  } finally {
+    request.cleanup();
   }
 
   if (response.status === 401) {
@@ -72,10 +104,11 @@ async function post<T>(path: string, body: unknown): Promise<T> {
   return response.json() as Promise<T>;
 }
 
-export async function evaluateSession(input: EvaluationInput): Promise<EvaluationResult> {
+export async function evaluateSession(input: EvaluationInput, signal?: AbortSignal): Promise<EvaluationResult> {
   try {
-    return await post<EvaluationResult>('/evaluate', input);
+    return await post<EvaluationResult>('/evaluate', input, signal);
   } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') throw error;
     // Interviews are graded Q&A: a silent local fallback would return a
     // plausible-looking score that ignores the answers, so surface the error.
     if (input.mode === 'INTERVIEW') throw error;
@@ -84,25 +117,33 @@ export async function evaluateSession(input: EvaluationInput): Promise<Evaluatio
   }
 }
 
-export async function startInterview(input: {
-  role: string;
-  customQuestions: string[];
-}): Promise<InterviewStartResult> {
-  return post<InterviewStartResult>('/interview/start', input);
+export async function startInterview(
+  input: {
+    role: string;
+    customQuestions: string[];
+  },
+  signal?: AbortSignal
+): Promise<InterviewStartResult> {
+  return post<InterviewStartResult>('/interview/start', input, signal);
 }
 
-export async function answerInterview(input: InterviewTurnInput): Promise<InterviewTurnResult> {
-  return post<InterviewTurnResult>('/interview/turn', input);
+export async function answerInterview(
+  input: InterviewTurnInput,
+  signal?: AbortSignal
+): Promise<InterviewTurnResult> {
+  return post<InterviewTurnResult>('/interview/turn', input, signal);
 }
 
 export async function generateConversationReply(
   transcript: string,
-  history: { speaker: string; text: string }[]
+  history: { speaker: string; text: string }[],
+  signal?: AbortSignal
 ): Promise<string> {
   try {
-    const result = await post<{ reply: string }>('/conversation-reply', { transcript, history });
+    const result = await post<{ reply: string }>('/conversation-reply', { transcript, history }, signal);
     return result.reply;
-  } catch {
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') throw error;
     return 'I understand. Could you tell me a little more about what happened and how you handled it?';
   }
 }

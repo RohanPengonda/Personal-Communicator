@@ -36,6 +36,9 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
   const timerRef = useRef<number | null>(null);
   const mediaKindRef = useRef<'video' | 'audio'>('audio');
 
+  const [analyzeError, setAnalyzeError] = useState('');
+  const analyzeAbortRef = useRef<AbortController | null>(null);
+
   const stopRecorder = useCallback(async () => {
     const recorder = recorderRef.current;
     recorderRef.current = null;
@@ -79,6 +82,7 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
     stopTimer();
     void stopTracker();
     void stopRecorder();
+    analyzeAbortRef.current?.abort();
     releaseStream();
   }, [releaseStream, stopRecorder, stopTimer, stopTracker]);
 
@@ -143,6 +147,7 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
     setTimerSeconds(0);
     setNoSpeech(false);
     setWarning('');
+    setAnalyzeError('');
     wordTimingsRef.current = [];
     setIsRecording(true);
 
@@ -214,6 +219,7 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
     }
 
     setIsAnalyzing(true);
+    setAnalyzeError('');
 
     const evalInput = {
       mode: 'LIVE_COACH' as TrainingMode,
@@ -225,52 +231,65 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
       previousAttemptSession
     };
 
-    const evalResult = await evaluateSession(evalInput);
-    let mediaUrl: string | undefined;
-    if (recording) {
-      try {
-        mediaUrl = await api.uploadRecording(sessionId, recording);
-      } catch (error) {
-        console.warn('Recording upload failed:', error);
-        setWarning('The recording could not be uploaded. The session will still be saved without it.');
-      }
-    }
-
-    const attemptNum = previousAttemptSession ? previousAttemptSession.attemptNumber + 1 : 1;
-
-    const newSession: Session = {
-      id: sessionId,
-      timestamp: new Date().toISOString(),
-      mode: 'LIVE_COACH',
-      modeLabel: 'Live Coach Session',
-      durationSeconds: Math.max(10, timerSeconds),
-      contextPrompt: 'Live Speech Coaching',
-      transcript: finalTranscript,
-      score: evalResult.score,
-      utterances: [
-        {
-          id: 'u-1',
-          speaker: 'USER',
-          timestamp: '00:00',
-          text: finalTranscript,
-          metrics: { paceWPM: paceWpm, fillerCount }
+    const controller = new AbortController();
+    analyzeAbortRef.current = controller;
+    try {
+      const evalResult = await evaluateSession(evalInput, controller.signal);
+      let mediaUrl: string | undefined;
+      if (recording) {
+        try {
+          mediaUrl = await api.uploadRecording(sessionId, recording);
+        } catch (error) {
+          console.warn('Recording upload failed:', error);
+          setWarning('The recording could not be uploaded. The session will still be saved without it.');
         }
-      ],
-      metrics: evalResult.metrics,
-      replays: evalResult.replays,
-      whyCoaching: evalResult.whyCoaching,
-      attemptNumber: attemptNum,
-      previousAttemptId: previousAttemptSession?.id,
-      deltas: evalResult.deltas,
-      oneThingToPractice: evalResult.oneThingToPractice,
-      mediaUrl,
-      mediaKind: recording ? mediaKindRef.current : undefined,
-      evaluationSource: evalResult.source,
-      wordTimings
-    };
+      }
 
-    setIsAnalyzing(false);
-    onSessionComplete(newSession);
+      const attemptNum = previousAttemptSession ? previousAttemptSession.attemptNumber + 1 : 1;
+
+      const newSession: Session = {
+        id: sessionId,
+        timestamp: new Date().toISOString(),
+        mode: 'LIVE_COACH',
+        modeLabel: 'Live Coach Session',
+        durationSeconds: Math.max(10, timerSeconds),
+        contextPrompt: 'Live Speech Coaching',
+        transcript: finalTranscript,
+        score: evalResult.score,
+        utterances: [
+          {
+            id: 'u-1',
+            speaker: 'USER',
+            timestamp: '00:00',
+            text: finalTranscript,
+            metrics: { paceWPM: paceWpm, fillerCount }
+          }
+        ],
+        metrics: evalResult.metrics,
+        replays: evalResult.replays,
+        whyCoaching: evalResult.whyCoaching,
+        attemptNumber: attemptNum,
+        previousAttemptId: previousAttemptSession?.id,
+        deltas: evalResult.deltas,
+        oneThingToPractice: evalResult.oneThingToPractice,
+        mediaUrl,
+        mediaKind: recording ? mediaKindRef.current : undefined,
+        evaluationSource: evalResult.source,
+        wordTimings
+      };
+
+      onSessionComplete(newSession);
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') {
+        setAnalyzeError('Analysis cancelled. You can start a new session.');
+        return;
+      }
+      console.error('Live Coach evaluation failed:', error);
+      setAnalyzeError('Could not analyze this session. Check the server and try again.');
+    } finally {
+      if (analyzeAbortRef.current === controller) analyzeAbortRef.current = null;
+      setIsAnalyzing(false);
+    }
   };
 
   const formatTimer = (secs: number) => {
@@ -349,7 +368,24 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
               <Square className="w-5 h-5" /> Finish & analyze
             </button>
           )}
-          {isAnalyzing && <p className="analyzing"><Sparkles className="w-4 h-4" /> Analyzing</p>}
+          {isAnalyzing && (
+            <div className="analyzing-row">
+              <p className="analyzing"><Sparkles className="w-4 h-4" /> Analyzing</p>
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => analyzeAbortRef.current?.abort()}
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+          {analyzeError && (
+            <div className="no-speech" role="status">
+              <AlertCircle className="w-4 h-4" />
+              <span>{analyzeError}</span>
+            </div>
+          )}
           {noSpeech && (
             <div className="no-speech" role="status">
               <AlertCircle className="w-4 h-4" />
