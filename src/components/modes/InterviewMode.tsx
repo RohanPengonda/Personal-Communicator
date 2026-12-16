@@ -255,7 +255,22 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
         }
       },
       onPaceUpdate: () => {},
-      onFillerDetected: () => {}
+      onFillerDetected: () => {},
+      onError: (message) => {
+        if (!aliveRef.current) return;
+        setError(message);
+        // Fatal recognition errors (permission/audio-capture/start failure)
+        // leave the recognizer dead; clear listening state so the UI doesn't
+        // stay stuck on "Listening...".
+        if (isListeningRef.current && !finalizingRef.current) {
+          stopSilenceWatcher();
+          isListeningRef.current = false;
+          setIsListening(false);
+          const deadTracker = trackerRef.current;
+          trackerRef.current = null;
+          void deadTracker?.stop();
+        }
+      }
     });
 
     try {

@@ -151,6 +151,12 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
     wordTimingsRef.current = [];
     setIsRecording(true);
 
+    if (!SpeechTracker.isSupported()) {
+      setIsRecording(false);
+      setWarning('Speech recognition is not supported in this browser. Use Chrome or Edge for Live Coach.');
+      return;
+    }
+
     const stream = await ensureAudioStream();
     if (!stream) {
       setIsRecording(false);
@@ -176,6 +182,9 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
       },
       onWordTimings: (timings) => {
         wordTimingsRef.current = timings;
+      },
+      onError: (message) => {
+        setWarning(message);
       }
     });
 
@@ -189,7 +198,7 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
       await stopRecorder();
       if (!cameraActive) releaseStream();
       setIsRecording(false);
-      setWarning('Microphone could not be started. Check browser permissions and try again.');
+      setWarning('Speech recognition could not be started. Check microphone permissions and try Chrome or Edge.');
       return;
     }
 

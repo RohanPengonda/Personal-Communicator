@@ -17,6 +17,7 @@ export interface SpeechTrackerCallbacks {
   onPaceUpdate: (wpm: number) => void;
   onFillerDetected: (count: number, lastFiller: string) => void;
   onWordTimings?: (timings: WordTiming[]) => void;
+  onError?: (message: string) => void;
 }
 
 export class SpeechTracker {
@@ -26,11 +27,14 @@ export class SpeechTracker {
   private mediaStream: MediaStream | null = null;
   private ownsStream = false;
   private isListening = false;
+  private shouldListen = false;
   private fullTranscript = '';
   private startTime = 0;
   private fillerCount = 0;
   private animationFrameId = 0;
   private timingTracker: RecognitionTimingTracker | null = null;
+  private restartTimerId = 0;
+  private fatalError = false;
 
   private callbacks: SpeechTrackerCallbacks;
 
@@ -38,22 +42,28 @@ export class SpeechTracker {
     this.callbacks = callbacks;
   }
 
+  public static isSupported(): boolean {
+    return !!((window as any).SpeechRecognition || (window as any).webkitSpeechRecognition);
+  }
+
   public async start(stream?: MediaStream) {
     this.fullTranscript = '';
     this.fillerCount = 0;
     this.startTime = Date.now();
-    this.isListening = true;
+    this.shouldListen = true;
+    this.fatalError = false;
     this.timingTracker = new RecognitionTimingTracker();
 
     // 1. Web Speech Recognition Setup
     const SpeechRecognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (SpeechRecognition) {
-      this.recognition = new SpeechRecognition();
-      this.recognition.continuous = true;
-      this.recognition.interimResults = true;
-      this.recognition.lang = 'en-US';
+      const recognition = new SpeechRecognition();
+      this.recognition = recognition;
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.lang = 'en-US';
 
-      this.recognition.onresult = (event: SpeechRecognitionEvent) => {
+      recognition.onresult = (event: SpeechRecognitionEvent) => {
         this.timingTracker?.observe(event);
         this.emitWordTimings();
 
@@ -79,17 +89,54 @@ export class SpeechTracker {
         this.calculatePace(currentTotal);
       };
 
-      this.recognition.onerror = (err: SpeechRecognitionErrorEvent) => {
+      recognition.onerror = (err: SpeechRecognitionErrorEvent) => {
         console.warn('Speech recognition error:', err.error);
+        if (!this.shouldListen) return;
+        if (err.error === 'not-allowed' || err.error === 'service-not-allowed') {
+          this.fatalError = true;
+          this.callbacks.onError?.('Speech recognition permission was denied. Check microphone permissions and try again.');
+          return;
+        }
+        if (err.error === 'audio-capture') {
+          this.fatalError = true;
+          this.callbacks.onError?.('No microphone was available for speech recognition.');
+          return;
+        }
+        // 'no-speech', 'network', and transient errors can be recovered by onend restart.
+      };
+
+      recognition.onend = () => {
+        this.isListening = false;
+        if (!this.shouldListen || this.fatalError || this.recognition !== recognition) return;
+        if (this.restartTimerId) window.clearTimeout(this.restartTimerId);
+        this.restartTimerId = window.setTimeout(() => {
+          this.restartTimerId = 0;
+          if (!this.shouldListen || this.fatalError || this.recognition !== recognition) return;
+          try {
+            recognition.start();
+            this.isListening = true;
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            // InvalidStateError means it's already running; ignore.
+            if (/started|invalid state/i.test(message)) {
+              this.isListening = true;
+              return;
+            }
+            console.warn('Speech recognition restart issue:', error);
+          }
+        }, 250);
       };
 
       try {
-        this.recognition.start();
+        recognition.start();
+        this.isListening = true;
       } catch (e) {
         console.warn('Speech recognition start issue:', e);
+        this.callbacks.onError?.('Speech recognition could not be started in this browser.');
       }
     } else {
       console.warn('Web Speech API not natively supported in this browser.');
+      this.callbacks.onError?.('Speech recognition is not supported in this browser. Use Chrome or Edge.');
     }
 
     // 2. Web Audio Analyser Setup
@@ -115,7 +162,13 @@ export class SpeechTracker {
   }
 
   public async stop(): Promise<void> {
+    this.shouldListen = false;
     this.isListening = false;
+
+    if (this.restartTimerId) {
+      window.clearTimeout(this.restartTimerId);
+      this.restartTimerId = 0;
+    }
 
     if (this.animationFrameId) {
       cancelAnimationFrame(this.animationFrameId);
