@@ -396,11 +396,24 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
 
   const handleStart = async () => {
     const lines = setupText.split('\n').map((line) => line.trim()).filter(Boolean);
-    const customQuestions = lines
-      .filter((line) => line.includes('?') || /^\d+[.)]\s*/.test(line))
-      .map((line) => line.replace(/^\d+[.)]\s*/, '').trim())
+    const isQuestionLine = (line: string) => line.includes('?') || /^\s*(\d+[.)]|[-*])\s+/.test(line);
+    const explicitQuestionLines = lines.filter(isQuestionLine);
+    const roleLines = lines.filter((line) => !isQuestionLine(line));
+
+    let customQuestions = explicitQuestionLines
+      .map((line) => line.replace(/^\s*(\d+[.)]|[-*])\s*/, '').trim())
       .filter(Boolean);
-    const role = lines.length && !customQuestions.length ? lines.join(' ') : selectedRole;
+    let role = roleLines.length ? roleLines.join(' ') : selectedRole;
+
+    // A single plain line with no question marker is ambiguous; treat it as a
+    // custom question so pasted questions like "Tell me about yourself" work.
+    // Multiple plain lines with no markers are treated as a question list.
+    if (customQuestions.length === 0 && lines.length > 0) {
+      customQuestions = lines
+        .map((line) => line.replace(/^\s*(\d+[.)]|[-*])\s*/, '').trim())
+        .filter(Boolean);
+      role = selectedRole;
+    }
 
     setError('');
     recordedSegmentsRef.current = [];
@@ -738,7 +751,7 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
               rows={5}
             />
             <p className="setup-hint">
-              Leave blank to use the selected role. Paste one question per line to use your own questions.
+              Leave blank to use the selected role. Paste one question per line to use your own questions. If you include role details with questions, put each question on its own line (a question mark or numbered/bulleted line helps).
             </p>
 
             {error && (
