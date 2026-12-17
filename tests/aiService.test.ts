@@ -10,7 +10,8 @@ import {
   parseJsonObject,
   resolveProviderOrder,
   sanitizeWebSources,
-  withOnline
+  withOnline,
+  withoutDuplicateCurrentTurn
 } from '../server/aiService.ts';
 
 test('placeholder AI keys are rejected before a request is made', () => {
@@ -134,6 +135,25 @@ test('interview turn normalization rejects canned feedback and model answers', (
   const missingNextQuestion = structuredClone(complete) as any;
   delete missingNextQuestion.nextQuestion;
   assert.throws(() => normalizeInterviewTurn(missingNextQuestion, []), /missing nextQuestion/);
+});
+
+test('the current turn is excluded from prior-turn history', () => {
+  const history = [
+    { speaker: 'AI', text: 'Tell me about a project.' },
+    { speaker: 'USER', text: 'I built a reporting tool.' },
+    { speaker: 'AI', text: 'What was the impact?' },
+    { speaker: 'USER', text: 'It saved ten hours a week.' }
+  ];
+
+  assert.deepEqual(withoutDuplicateCurrentTurn(history, 'It saved ten hours a week.', 8), [
+    { speaker: 'AI', text: 'Tell me about a project.' },
+    { speaker: 'USER', text: 'I built a reporting tool.' },
+    { speaker: 'AI', text: 'What was the impact?' }
+  ]);
+  assert.deepEqual(withoutDuplicateCurrentTurn(history, 'A different answer.', 2), [
+    { speaker: 'AI', text: 'What was the impact?' },
+    { speaker: 'USER', text: 'It saved ten hours a week.' }
+  ]);
 });
 
 test('deltas report no baseline instead of fabricating improvement', () => {

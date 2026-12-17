@@ -164,13 +164,14 @@ export const ConversationMode: React.FC<Props> = ({ onSessionComplete, previousA
       timestamp: new Date().toISOString(),
       text: cleanText
     };
+    const historyBeforeUser = utterancesRef.current.map(({ speaker, text }) => ({ speaker, text }));
     const withUser = [...utterancesRef.current, userUtterance];
     applyUtterances(withUser);
 
     const controller = new AbortController();
     replyAbortRef.current = controller;
     try {
-      const reply = await generateConversationReply(cleanText, withUser, controller.signal);
+      const reply = await generateConversationReply(cleanText, historyBeforeUser, controller.signal);
       if (conversationVersionRef.current !== version) return;
       const aiUtterance: Utterance = {
         id: createId('a'),

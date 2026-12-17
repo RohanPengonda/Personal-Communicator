@@ -324,6 +324,10 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
       return;
     }
 
+    const history = chatRef.current.map((item) => ({
+      speaker: item.kind === 'answer' ? 'USER' as const : 'AI' as const,
+      text: item.kind === 'feedback' ? `Coach: ${item.text}` : item.text
+    }));
     appendChat({ kind: 'answer', text: transcript });
     isThinkingRef.current = true;
     setIsThinking(true);
@@ -331,11 +335,6 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
     requestAbortRef.current = controller;
 
     try {
-      const history = chatRef.current.map((item) => ({
-        speaker: item.kind === 'answer' ? 'USER' as const : 'AI' as const,
-        text: item.kind === 'feedback' ? `Coach: ${item.text}` : item.text
-      }));
-
       const result = await answerInterview({
         role: roleRef.current,
         question,
