@@ -722,7 +722,7 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
               <div>
                 <p className="eyebrow">Step 1</p>
                 <h2>Set up your interview</h2>
-                <p>Pick a role or paste your own questions. Answers and feedback are grounded in current web sources.</p>
+                <p>Pick a role or paste your own questions. When web grounding is available, answers may include source links.</p>
               </div>
             </div>
 

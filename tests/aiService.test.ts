@@ -5,6 +5,8 @@ import {
   calculateDeltas,
   failureCooldownMs,
   isPlaceholderKey,
+  normalizeEvaluation,
+  normalizeInterviewTurn,
   parseJsonObject,
   resolveProviderOrder,
   sanitizeWebSources,
@@ -82,6 +84,56 @@ test('web sources are validated, deduplicated, titled, and capped', () => {
   assert.equal(sources[1].title, 'news.example.org');
   assert.equal(new Set(sources.map((source) => source.uri)).size, 6);
   assert.ok(sources.every((source) => /^https?:\/\//.test(source.uri)));
+});
+
+test('evaluation normalization rejects missing scores and fake takeaways', () => {
+  const complete = {
+    score: 8,
+    metrics: {
+      overall: 8, storytelling: 7, clarity: 8, engagement: 9, confidence: 8,
+      wit: 6, spontaneity: 7, conciseness: 8, structure: 8,
+      audienceAdaptation: 7, explanationQuality: 8, fillerWordsCount: 2,
+      speakingPaceWPM: 130, responseRelevance: 9
+    },
+    oneThingToPractice: 'Use one concrete example.'
+  };
+  assert.equal(normalizeEvaluation(complete).metrics.overall, 8);
+
+  const missingClarity = structuredClone(complete) as any;
+  delete missingClarity.metrics.clarity;
+  assert.throws(() => normalizeEvaluation(missingClarity), /missing clarity/);
+
+  const missingTakeaway = structuredClone(complete) as any;
+  delete missingTakeaway.oneThingToPractice;
+  assert.throws(() => normalizeEvaluation(missingTakeaway), /missing oneThingToPractice/);
+});
+
+test('interview turn normalization rejects canned feedback and model answers', () => {
+  const complete = {
+    verdict: 'strong',
+    feedback: 'Good, but add a concrete metric.',
+    modelAnswer: 'I led a migration that cut latency by 30%.',
+    score: 8,
+    followUp: '',
+    nextQuestion: 'How did you handle the trade-off?'
+  };
+  assert.equal(normalizeInterviewTurn(complete, []).score, 8);
+
+  const missingFeedback = structuredClone(complete) as any;
+  delete missingFeedback.feedback;
+  assert.throws(() => normalizeInterviewTurn(missingFeedback, []), /missing feedback/);
+
+  const missingAnswer = structuredClone(complete) as any;
+  delete missingAnswer.modelAnswer;
+  assert.throws(() => normalizeInterviewTurn(missingAnswer, []), /missing modelAnswer/);
+
+  const missingScore = structuredClone(complete) as any;
+  delete missingScore.score;
+  assert.throws(() => normalizeInterviewTurn(missingScore, []), /missing score/);
+
+  const missingNextQuestion = structuredClone(complete) as any;
+  delete missingNextQuestion.nextQuestion;
+  assert.throws(() => normalizeInterviewTurn(missingNextQuestion, []), /missing nextQuestion/);
 });
 
 test('deltas report no baseline instead of fabricating improvement', () => {

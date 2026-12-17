@@ -825,12 +825,28 @@ function safeNumber(value: unknown, fallback: number, min: number, max: number):
   return Math.max(min, Math.min(max, number));
 }
 
-function safeScore(value: unknown, fallback = 6): number {
-  return round1(safeNumber(value, fallback, 1, 10));
+function requiredText(value: unknown, field: string, limit = 2000): string {
+  const text = safeText(value, limit);
+  if (!text) throw new Error(`AI response missing ${field}`);
+  return text;
 }
 
-function safeCount(value: unknown, fallback = 0): number {
-  return Math.round(safeNumber(value, fallback, 0, 10000));
+function requiredScore(value: unknown, field: string): number {
+  if (value === null || value === undefined || value === '') {
+    throw new Error(`AI response missing ${field}`);
+  }
+  const number = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(number)) throw new Error(`AI response has invalid ${field}`);
+  return round1(clamp(number, 1, 10));
+}
+
+function requiredCount(value: unknown, field: string, fallbackMax = 10000): number {
+  if (value === null || value === undefined || value === '') {
+    throw new Error(`AI response missing ${field}`);
+  }
+  const number = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(number)) throw new Error(`AI response has invalid ${field}`);
+  return Math.round(clamp(number, 0, fallbackMax));
 }
 
 export function sanitizeWebSources(value: unknown): WebSource[] {
@@ -862,14 +878,16 @@ export function sanitizeWebSources(value: unknown): WebSource[] {
   return sources;
 }
 
-function normalizeEvaluation(raw: unknown): EvaluationResult {
+export function normalizeEvaluation(raw: unknown): EvaluationResult {
   const data = asRecord(raw) ?? {};
-  const rawMetrics = asRecord(data.metrics) ?? {};
-  const fallbackScore = safeScore(data.score ?? rawMetrics.overall, 6);
-  const metric = (key: keyof CommunicationMetrics) => safeScore(rawMetrics[key] ?? fallbackScore, fallbackScore);
+  const rawMetrics = asRecord(data.metrics);
+  if (!rawMetrics) throw new Error('AI response missing metrics');
+
+  const overall = requiredScore(rawMetrics.overall ?? data.score, 'overall score');
+  const metric = (key: keyof CommunicationMetrics) => requiredScore(rawMetrics[key], key);
 
   const metrics: CommunicationMetrics = {
-    overall: metric('overall'),
+    overall,
     storytelling: metric('storytelling'),
     clarity: metric('clarity'),
     engagement: metric('engagement'),
@@ -880,8 +898,8 @@ function normalizeEvaluation(raw: unknown): EvaluationResult {
     structure: metric('structure'),
     audienceAdaptation: metric('audienceAdaptation'),
     explanationQuality: metric('explanationQuality'),
-    fillerWordsCount: safeCount(rawMetrics.fillerWordsCount),
-    speakingPaceWPM: safeCount(rawMetrics.speakingPaceWPM, 135),
+    fillerWordsCount: requiredCount(rawMetrics.fillerWordsCount, 'fillerWordsCount'),
+    speakingPaceWPM: requiredCount(rawMetrics.speakingPaceWPM, 'speakingPaceWPM'),
     responseRelevance: metric('responseRelevance')
   };
 
@@ -926,7 +944,7 @@ function normalizeEvaluation(raw: unknown): EvaluationResult {
     metrics,
     replays,
     whyCoaching,
-    oneThingToPractice: safeText(data.oneThingToPractice, 300) || 'Lead with the main point, then support it with one specific example.',
+    oneThingToPractice: requiredText(data.oneThingToPractice, 'oneThingToPractice', 300),
     source: 'AI'
   };
 }
@@ -938,21 +956,22 @@ function normalizeInterviewQuestion(raw: unknown): string {
   return question;
 }
 
-function normalizeInterviewTurn(raw: unknown, sources: WebSource[]): InterviewTurnResult {
+export function normalizeInterviewTurn(raw: unknown, sources: WebSource[]): InterviewTurnResult {
   const data = asRecord(raw) ?? {};
   const verdictValue = safeText(data.verdict, 20).toLowerCase();
-  const verdict: InterviewVerdict = verdictValue === 'strong' || verdictValue === 'weak'
-    ? verdictValue
-    : 'partial';
+  if (verdictValue !== 'strong' && verdictValue !== 'partial' && verdictValue !== 'weak') {
+    throw new Error('AI response missing verdict');
+  }
+  const verdict = verdictValue as InterviewVerdict;
+  const followUp = safeText(data.followUp, 600);
 
   return {
-    feedback: safeText(data.feedback, 1200) || 'Review the model answer below for a stronger response.',
+    feedback: requiredText(data.feedback, 'feedback', 1200),
     verdict,
-    modelAnswer: safeText(data.modelAnswer, 2000) || 'Keep your answer specific and support it with a concrete example.',
-    score: safeScore(data.score, 6),
-    followUp: safeText(data.followUp, 600),
-    nextQuestion: safeText(data.nextQuestion, 600) ||
-      'Tell me about a recent example that proves you are a strong fit for this role.',
+    modelAnswer: requiredText(data.modelAnswer, 'modelAnswer', 2000),
+    score: requiredScore(data.score, 'score'),
+    followUp,
+    nextQuestion: requiredText(data.nextQuestion, 'nextQuestion', 600),
     sources: sanitizeWebSources(sources)
   };
 }
