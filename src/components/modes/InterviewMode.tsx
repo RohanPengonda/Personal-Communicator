@@ -38,14 +38,8 @@ const formatClock = (seconds: number) => {
   const value = Math.max(0, Math.round(seconds));
   return `${Math.floor(value / 60).toString().padStart(2, '0')}:${(value % 60).toString().padStart(2, '0')}`;
 };
-// Camera can be switched on or off mid-interview, which restarts the
-// MediaRecorder. Combine the resulting segments so nothing is lost.
-const buildRecording = (segments: Blob[]): Blob | null => {
-  const valid = segments.filter((segment) => segment.size > 0);
-  if (!valid.length) return null;
-  if (valid.length === 1) return valid[0];
-  return new Blob(valid, { type: valid[0].type || 'video/webm' });
-};
+// The recorder starts once per interview. Camera changes only enable/disable
+// the existing video track, so the saved file keeps a single WebM container.
 const silenceMs = 2200;
 
 interface ChatItem {
@@ -90,7 +84,7 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
   const trackerRef = useRef<SpeechTracker | null>(null);
   const cameraStreamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<SessionRecorder | null>(null);
-  const recordedSegmentsRef = useRef<Blob[]>([]);
+  const finalRecordingRef = useRef<Blob | null>(null);
   const mediaKindRef = useRef<'video' | 'audio'>('audio');
   const endingRef = useRef(false);
   const aliveRef = useRef(true);
@@ -129,10 +123,14 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
     }
   }, []);
 
-  const stopAndKeepRecording = useCallback(async () => {
-    const stopped = await stopRecorder();
-    if (stopped && stopped.size > 0) recordedSegmentsRef.current.push(stopped);
-  }, [stopRecorder]);
+  const startRecorderForStream = useCallback((stream: MediaStream) => {
+    if (recorderRef.current) return;
+    const recorder = new SessionRecorder();
+    if (recorder.start(stream)) {
+      recorderRef.current = recorder;
+      mediaKindRef.current = stream.getVideoTracks().length ? 'video' : 'audio';
+    }
+  }, []);
 
   const releaseCamera = useCallback(() => {
     cameraStreamRef.current?.getTracks().forEach((track) => track.stop());
@@ -415,7 +413,7 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
     }
 
     setError('');
-    recordedSegmentsRef.current = [];
+    finalRecordingRef.current = null;
     mediaKindRef.current = 'audio';
     endingRef.current = false;
     roleRef.current = role;
@@ -444,12 +442,8 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
       // Start the recorder only after the interview is confirmed, so a failed
       // AI start cannot leave the camera recording in the background. It may
       // already be running if the camera was switched on during this await.
-      if (cameraStreamRef.current && !recorderRef.current) {
-        const recorder = new SessionRecorder();
-        if (recorder.start(cameraStreamRef.current)) {
-          recorderRef.current = recorder;
-          mediaKindRef.current = cameraStreamRef.current.getVideoTracks().length ? 'video' : 'audio';
-        }
+      if (cameraStreamRef.current) {
+        startRecorderForStream(cameraStreamRef.current);
       }
 
       appendQuestion(result.question, false);
@@ -505,9 +499,12 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
     }
 
     // Stop capture before evaluation so a provider failure cannot leave the
-    // camera/microphone recording in the background. Segments are kept so a
-    // retry after an AI failure can still upload the video.
-    await stopAndKeepRecording();
+    // camera/microphone recording in the background. Keep the single finished
+    // file so a retry after an AI failure can still upload it.
+    const stoppedRecording = await stopRecorder();
+    if (stoppedRecording && stoppedRecording.size > 0) {
+      finalRecordingRef.current = stoppedRecording;
+    }
     // Ending the interview must also release the camera; otherwise the camera
     // light stays on for the whole evaluation and upload.
     releaseCamera();
@@ -535,8 +532,8 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
       if (!aliveRef.current) return;
 
       const sessionId = `sess-${crypto.randomUUID()}`;
-      const recording = buildRecording(recordedSegmentsRef.current);
-      recordedSegmentsRef.current = [];
+      const recording = finalRecordingRef.current;
+      finalRecordingRef.current = null;
       let mediaUrl: string | undefined;
       if (recording) {
         try {
@@ -606,11 +603,22 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
     cameraBusyRef.current = true;
     try {
       if (cameraEnabled) {
-        await stopAndKeepRecording();
-        cameraStreamRef.current?.getTracks().forEach((track) => track.stop());
-        cameraStreamRef.current = null;
-        if (videoRef.current) videoRef.current.srcObject = null;
+        // Keep the track and the recorder alive; disabling the video track avoids
+        // a second WebM container that would have to be concatenated on save.
+        cameraStreamRef.current?.getVideoTracks().forEach((track) => {
+          track.enabled = false;
+        });
         setCameraEnabled(false);
+        return;
+      }
+
+      if (cameraStreamRef.current) {
+        cameraStreamRef.current.getVideoTracks().forEach((track) => {
+          track.enabled = true;
+        });
+        if (videoRef.current) videoRef.current.srcObject = cameraStreamRef.current;
+        setCameraEnabled(true);
+        if (phaseRef.current === 'chat') startRecorderForStream(cameraStreamRef.current);
         return;
       }
 
@@ -625,13 +633,7 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
 
       // Turning the camera on during a live interview must also start
       // recording; previously video appeared but never reached the saved file.
-      if (phaseRef.current === 'chat' && !recorderRef.current) {
-        const recorder = new SessionRecorder();
-        if (recorder.start(stream)) {
-          recorderRef.current = recorder;
-          mediaKindRef.current = stream.getVideoTracks().length ? 'video' : 'audio';
-        }
-      }
+      if (phaseRef.current === 'chat') startRecorderForStream(stream);
     } catch {
       setError('Camera access was denied. You can continue with voice only.');
     } finally {

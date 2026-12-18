@@ -20,18 +20,30 @@ export const App: React.FC = () => {
   const [saveError, setSaveError] = useState('');
 
   useEffect(() => {
-    void api.getAuthStatus().then((status) => {
-      if (status.enabled && !status.authenticated) setNeedsLogin(true);
-    });
+    void api.getAuthStatus()
+      .then((status) => {
+        if (status.enabled && !status.authenticated) setNeedsLogin(true);
+      })
+      .catch((error) => {
+        if ((error as Error)?.name !== 'AbortError') {
+          console.warn('Could not check auth status:', error);
+        }
+      });
     const onUnauthorized = () => setNeedsLogin(true);
     window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
     return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
   }, []);
 
   useEffect(() => {
-    void api.getLatestSessions().then((items) => {
-      setLastSessions(items as Partial<Record<TrainingMode, Session>>);
-    });
+    void api.getLatestSessions()
+      .then((items) => {
+        setLastSessions(items as Partial<Record<TrainingMode, Session>>);
+      })
+      .catch((error) => {
+        if ((error as Error)?.name !== 'AbortError') {
+          console.warn('Could not load latest sessions:', error);
+        }
+      });
   }, [authEpoch]);
 
   const selectTab = (tab: ActiveTab) => {

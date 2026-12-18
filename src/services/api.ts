@@ -25,22 +25,8 @@ export function resolveMediaUrl(url?: string): string | undefined {
   return `${origin}${url}`;
 }
 
-const EMPTY_PAGE: SessionPage = { items: [], total: 0, page: 1, pageSize: 10, pageCount: 1 };
-const emptyBySource = () => ({ AI: { count: 0, average: 0, best: 0 }, MOCK: { count: 0, average: 0, best: 0 } });
-const EMPTY_STATS: ProgressStats = {
-  summary: {
-    total: 0,
-    average: 0,
-    best: 0,
-    recent: 0,
-    bySource: emptyBySource(),
-    unlabeled: 0
-  },
-  trend: [],
-  averages: {},
-  averagesBySource: { AI: {}, MOCK: {} },
-  comparisons: []
-};
+const DEFAULT_TIMEOUT_MS = Math.max(1000, Number(import.meta.env.VITE_API_TIMEOUT_MS) || 15000);
+const UPLOAD_TIMEOUT_MS = Math.max(DEFAULT_TIMEOUT_MS, Number(import.meta.env.VITE_UPLOAD_TIMEOUT_MS) || 30000);
 
 export class ApiError extends Error {
   readonly status?: number;
@@ -61,20 +47,60 @@ async function readError(response: Response): Promise<string> {
   }
 }
 
-async function request<T>(path: string, options?: RequestInit): Promise<T> {
-  let response: Response;
+function createRequestSignal(signal?: AbortSignal | null, timeoutMs = DEFAULT_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => {
+    controller.abort(new DOMException('Request timed out', 'TimeoutError'));
+  }, timeoutMs);
+  const onAbort = () => {
+    controller.abort(signal?.reason ?? new DOMException('Request cancelled', 'AbortError'));
+  };
+
+  if (signal?.aborted) onAbort();
+  else signal?.addEventListener('abort', onAbort, { once: true });
+
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      window.clearTimeout(timeoutId);
+      signal?.removeEventListener('abort', onAbort);
+    }
+  };
+}
+
+function isTimeout(signal: AbortSignal): boolean {
+  return (signal.reason as DOMException | undefined)?.name === 'TimeoutError';
+}
+
+async function fetchWithTimeout(
+  url: string,
+  options: RequestInit = {},
+  timeoutMs = DEFAULT_TIMEOUT_MS
+): Promise<Response> {
+  const timed = createRequestSignal(options.signal, timeoutMs);
   try {
-    response = await fetch(`${API_BASE}${path}`, {
-      ...options,
-      credentials: 'include',
-      headers: { ...options?.headers }
-    });
+    return await fetch(url, { ...options, signal: timed.signal });
   } catch (error) {
-    // Let callers distinguish a real network failure from a deliberately
-    // cancelled/stale request.
-    if ((error as Error)?.name === 'AbortError') throw error;
+    // A caller abort (for example a stale search) must keep its AbortError so
+    // components can ignore it instead of showing a misleading failure.
+    if (options.signal?.aborted) throw error;
+    if (isTimeout(timed.signal)) {
+      throw new ApiError(
+        `The request timed out after ${Math.round(timeoutMs / 1000)}s. Check that the server is running, then try again.`
+      );
+    }
     throw new ApiError(`Cannot reach the API server at ${API_BASE}. Start the server, then try again.`);
+  } finally {
+    timed.cleanup();
   }
+}
+
+async function request<T>(path: string, options?: RequestInit, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
+  const response = await fetchWithTimeout(`${API_BASE}${path}`, {
+    ...options,
+    credentials: 'include',
+    headers: { ...options?.headers }
+  }, timeoutMs);
 
   if (response.status === 401) {
     window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
@@ -87,19 +113,6 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
     return await response.json() as T;
   } catch {
     throw new ApiError('The server returned an invalid response.');
-  }
-}
-
-// Read-only calls keep the old tolerant behavior so the UI can render with
-// empty defaults when the API is unavailable. Mutations use request() directly
-// so failures surface instead of looking like successful saves.
-async function requestSafe<T>(path: string, options?: RequestInit): Promise<T | null> {
-  try {
-    return await request<T>(path, options);
-  } catch (error) {
-    if ((error as Error)?.name === 'AbortError') throw error;
-    console.warn(`API request failed: ${path}`, error);
-    return null;
   }
 }
 
@@ -116,21 +129,15 @@ function buildQuery(query: SessionQuery): string {
 
 export const api = {
   getAuthStatus: () =>
-    requestSafe<{ enabled: boolean; authenticated: boolean }>('/auth-status')
-      .then((status) => status ?? { enabled: false, authenticated: true }),
+    request<{ enabled: boolean; authenticated: boolean }>('/auth-status'),
 
   login: async (passcode: string) => {
-    let response: Response;
-    try {
-      response = await fetch(`${API_BASE}/auth/login`, {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode })
-      });
-    } catch {
-      throw new ApiError('Cannot reach the API server. Start the server, then try again.');
-    }
+    const response = await fetchWithTimeout(`${API_BASE}/auth/login`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ passcode })
+    });
     if (!response.ok) {
       throw new ApiError(await readError(response) || 'Could not unlock the app.', response.status);
     }
@@ -139,24 +146,23 @@ export const api = {
 
   logout: async () => {
     try {
-      await fetch(`${API_BASE}/auth/logout`, { method: 'POST', credentials: 'include' });
+      await fetchWithTimeout(`${API_BASE}/auth/logout`, { method: 'POST', credentials: 'include' });
     } catch {
       // Locking the UI is still useful even if the server is unreachable.
     }
   },
 
   getSessions: (query: SessionQuery = {}, options?: { signal?: AbortSignal }) =>
-    requestSafe<SessionPage>(`/sessions${buildQuery(query)}`, { signal: options?.signal })
-      .then((page) => page ?? EMPTY_PAGE),
+    request<SessionPage>(`/sessions${buildQuery(query)}`, { signal: options?.signal }),
 
   getSession: (id: string) =>
-    requestSafe<Session>(`/sessions/${encodeURIComponent(id)}`),
+    request<Session>(`/sessions/${encodeURIComponent(id)}`),
 
   getLatestSessions: () =>
-    requestSafe<Partial<Record<TrainingMode, Session>>>('/sessions/latest').then((result) => result ?? {}),
+    request<Partial<Record<TrainingMode, Session>>>('/sessions/latest'),
 
-  getProgressStats: () =>
-    requestSafe<ProgressStats>('/sessions/stats').then((stats) => stats ?? EMPTY_STATS),
+  getProgressStats: (options?: { signal?: AbortSignal }) =>
+    request<ProgressStats>('/sessions/stats', { signal: options?.signal }),
 
   uploadRecording: async (sessionId: string, blob: Blob) => {
     const result = await request<{ success: boolean; url: string }>(
@@ -165,7 +171,8 @@ export const api = {
         method: 'POST',
         headers: { 'Content-Type': blob.type || 'video/webm' },
         body: blob
-      }
+      },
+      UPLOAD_TIMEOUT_MS
     );
     return result.url;
   },
@@ -184,10 +191,10 @@ export const api = {
   },
 
   getStorage: (options?: { signal?: AbortSignal }) =>
-    requestSafe<{ bytes: number; count: number; retentionDays: number }>(
+    request<{ bytes: number; count: number; retentionDays: number }>(
       '/storage',
       { signal: options?.signal }
-    ).then((info) => info ?? { bytes: 0, count: 0, retentionDays: 0 }),
+    ),
 
   cleanupRecordings: async () => {
     const result = await request<{ success: boolean; removed: number }>('/recordings/cleanup', {
@@ -204,8 +211,8 @@ export const api = {
     });
   },
 
-  getConversations: () =>
-    requestSafe<SavedConversation[]>('/conversations').then((conversations) => conversations ?? []),
+  getConversations: (options?: { signal?: AbortSignal }) =>
+    request<SavedConversation[]>('/conversations', { signal: options?.signal }),
 
   saveConversation: async (conversation: SavedConversation) => {
     await request('/conversations', {

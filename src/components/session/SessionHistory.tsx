@@ -45,6 +45,8 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
   const [checked, setChecked] = useState<string[]>([]);
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [notice, setNotice] = useState('');
+  const [historyError, setHistoryError] = useState('');
+  const [storageError, setStorageError] = useState('');
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const cancelDeleteRef = useRef<HTMLButtonElement | null>(null);
@@ -60,6 +62,7 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
         const next = searchInput.trim();
         if (current.search === next) return current;
         setChecked([]);
+        setHistoryError('');
         return { ...current, search: next, page: 1 };
       });
     }, 300);
@@ -81,9 +84,9 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
         }
       })
       .catch((error) => {
-        if ((error as Error)?.name !== 'AbortError') {
-          console.warn('Could not load sessions:', error);
-        }
+        if ((error as Error)?.name === 'AbortError') return;
+        console.warn('Could not load sessions:', error);
+        if (active) setHistoryError((error as Error).message || 'Could not load sessions. Try again.');
       });
     return () => {
       active = false;
@@ -99,9 +102,9 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
         if (active) setStorage(info);
       })
       .catch((error) => {
-        if ((error as Error)?.name !== 'AbortError') {
-          console.warn('Could not load storage:', error);
-        }
+        if ((error as Error)?.name === 'AbortError') return;
+        console.warn('Could not load storage:', error);
+        if (active) setStorageError('Storage info unavailable.');
       });
     return () => {
       active = false;
@@ -109,7 +112,11 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
     };
   }, [refreshKey]);
 
-  const reload = () => setRefreshKey((value) => value + 1);
+  const reload = () => {
+    setHistoryError('');
+    setStorageError('');
+    setRefreshKey((value) => value + 1);
+  };
 
   const selectedId = useMemo(
     () => requestedId && result.items.some((item) => item.id === requestedId)
@@ -120,8 +127,9 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
   const selected = result.items.find((item) => item.id === selectedId) ?? null;
 
   const changeQuery = (changes: Partial<SessionQuery>) => {
-    // Clear hidden selections when the visible list changes.
+    // Clear hidden selections and stale load errors when the visible list changes.
     setChecked([]);
+    setHistoryError('');
     setQuery((current) => ({ ...current, ...changes, page: changes.page ?? 1 }));
   };
 
@@ -228,6 +236,7 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
               <RefreshCw className="w-3 h-3" /> Clean up now
             </button>
           </p>
+          {storageError && <p className="history-notice">{storageError}</p>}
           {notice && <p className="history-notice">{notice}</p>}
         </div>
         <History className="practice-header-icon" />
@@ -282,7 +291,15 @@ export const SessionHistory: React.FC<SessionHistoryProps> = ({ onPractice }) =>
             </div>
           )}
 
-          {result.items.length === 0 && <p className="history-empty">No sessions match these filters.</p>}
+          {historyError && (
+            <div className="interview-error" role="alert">
+              <span>Could not load sessions: {historyError}</span>
+              <button onClick={reload} className="link-button">Retry</button>
+            </div>
+          )}
+          {!historyError && result.items.length === 0 && (
+            <p className="history-empty">No sessions match these filters.</p>
+          )}
           {result.items.map((session) => (
             <div key={session.id} className="session-item-row">
               <input

@@ -33,6 +33,8 @@ export const ConversationMode: React.FC<Props> = ({ onSessionComplete, previousA
   const [showHistory, setShowHistory] = useState(false);
   const [saveError, setSaveError] = useState('');
   const [voiceError, setVoiceError] = useState('');
+  const [historyError, setHistoryError] = useState('');
+  const [historyRefreshKey, setHistoryRefreshKey] = useState(0);
   const recognitionRef = useRef<any>(null);
   const utterancesRef = useRef<Utterance[]>(utterances);
   const voiceEnabledRef = useRef(false);
@@ -49,8 +51,22 @@ export const ConversationMode: React.FC<Props> = ({ onSessionComplete, previousA
   const saveAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    api.getConversations().then(setConversations);
-  }, []);
+    const controller = new AbortController();
+    let active = true;
+    api.getConversations({ signal: controller.signal })
+      .then((items) => {
+        if (active) setConversations(items);
+      })
+      .catch((error) => {
+        if ((error as Error)?.name === 'AbortError') return;
+        console.warn('Could not load conversations:', error);
+        if (active) setHistoryError((error as Error).message || 'Could not load conversations. Try again.');
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [historyRefreshKey]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -90,6 +106,7 @@ export const ConversationMode: React.FC<Props> = ({ onSessionComplete, previousA
     try {
       await api.saveConversation(conversation);
       setSaveError('');
+      setHistoryError('');
       setConversations((items) => [
         conversation,
         ...items.filter((item) => item.id !== conversation.id)
@@ -365,6 +382,7 @@ export const ConversationMode: React.FC<Props> = ({ onSessionComplete, previousA
     try {
       await api.deleteConversation(conversationIdToDelete);
       setSaveError('');
+      setHistoryError('');
       setConversations((items) => items.filter((item) => item.id !== conversationIdToDelete));
     } catch (error) {
       console.warn('Conversation delete failed:', error);
@@ -460,7 +478,21 @@ export const ConversationMode: React.FC<Props> = ({ onSessionComplete, previousA
                 </button>
               </div>
             ))}
-            {conversations.length === 0 && (
+            {historyError && (
+              <div className="interview-error" role="alert">
+                <span>Could not load conversations: {historyError}</span>
+                <button
+                  onClick={() => {
+                    setHistoryError('');
+                    setHistoryRefreshKey((value) => value + 1);
+                  }}
+                  className="link-button"
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+            {!historyError && conversations.length === 0 && (
               <p className="history-empty">Saved conversations will appear here.</p>
             )}
           </div>

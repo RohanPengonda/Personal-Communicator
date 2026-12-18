@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import type { EvaluationSource, ProgressStats, TrainingMode } from '../../types';
 import { api } from '../../services/api';
-import { TrendingUp, BarChart3, ArrowUpRight, ArrowDownRight, Target } from 'lucide-react';
+import { AlertCircle, TrendingUp, BarChart3, ArrowUpRight, ArrowDownRight, Target } from 'lucide-react';
 
 const EMPTY_STATS: ProgressStats = {
   summary: {
@@ -51,10 +51,26 @@ const formatDelta = (value: number | null) =>
 export const ProgressDashboard: React.FC = () => {
   const [stats, setStats] = useState<ProgressStats>(EMPTY_STATS);
   const [metricSource, setMetricSource] = useState<EvaluationSource>('AI');
+  const [loadError, setLoadError] = useState('');
+  const [refreshKey, setRefreshKey] = useState(0);
 
   useEffect(() => {
-    void api.getProgressStats().then(setStats);
-  }, []);
+    const controller = new AbortController();
+    let active = true;
+    void api.getProgressStats({ signal: controller.signal })
+      .then((next) => {
+        if (active) setStats(next);
+      })
+      .catch((error) => {
+        if ((error as Error)?.name === 'AbortError') return;
+        console.warn('Could not load progress stats:', error);
+        if (active) setLoadError((error as Error).message || 'Could not load progress. Try again.');
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [refreshKey]);
 
   const chartPoints = useMemo(() => stats.trend.map((point, index) => ({
     x: stats.trend.length === 1 ? 260 : (index / (stats.trend.length - 1)) * 520,
@@ -75,7 +91,21 @@ export const ProgressDashboard: React.FC = () => {
         <TrendingUp className="practice-header-icon" />
       </header>
 
-      {stats.summary.total === 0 ? (
+      {loadError ? (
+        <div className="interview-error" role="alert">
+          <AlertCircle className="w-4 h-4" />
+          <span>Could not load progress: {loadError}</span>
+          <button
+            onClick={() => {
+              setLoadError('');
+              setRefreshKey((value) => value + 1);
+            }}
+            className="link-button"
+          >
+            Retry
+          </button>
+        </div>
+      ) : stats.summary.total === 0 ? (
         <div className="media-empty">Finish a practice session to start tracking progress.</div>
       ) : (
         <div className="progress-layout">
