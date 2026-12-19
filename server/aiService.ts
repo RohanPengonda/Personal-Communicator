@@ -386,11 +386,30 @@ const FILLER = /^(um|uh|like|basically|you\s+know|sort\s+of|kind\s+of|i\s+mean|h
 // incremental recognition events. The transcript can interleave AI and user
 // text, so pick the alignment that matches the most timing words rather than
 // taking the first identical word in the conversation.
+const ALIGN_LIMITS = {
+  chars: 20_000,
+  words: 4_000,
+  timings: 2_000,
+  // Repeated words (e.g. "um um um") used to make every candidate rescan the
+  // whole transcript. Sample at most this many start positions instead.
+  candidates: 64
+} as const;
+
 export function alignReplays(markers: SessionReplayMarker[], transcript: string, timings: WordTiming[]) {
   if (!timings.length) return markers;
 
   const text = normalize(transcript);
   const textWords = text.split(' ').filter(Boolean);
+  // A pathological transcript would still make alignment expensive; keep the
+  // marker timestamps as returned by the evaluator instead of burning time.
+  if (
+    text.length > ALIGN_LIMITS.chars ||
+    textWords.length > ALIGN_LIMITS.words ||
+    timings.length > ALIGN_LIMITS.timings
+  ) {
+    return markers;
+  }
+
   const wordPositions: { start: number; end: number }[] = [];
   let cursor = 0;
   textWords.forEach((word) => {
@@ -403,42 +422,71 @@ export function alignReplays(markers: SessionReplayMarker[], transcript: string,
     .filter((item) => item.words.length > 0);
   const flatWords = timingWords.flatMap((item) => item.words);
   const owners = timingWords.flatMap((item) => item.words.map(() => item.index));
+  if (!flatWords.length) return markers;
 
-  let bestStart = 0;
-  let bestScore = -1;
-  for (let start = 0; start < textWords.length && flatWords.length; start += 1) {
-    if (textWords[start] !== flatWords[0]) continue;
-    let matched = 0;
-    let offset = 0;
+  const positionsByWord = new Map<string, number[]>();
+  textWords.forEach((word, index) => {
+    const positions = positionsByWord.get(word);
+    if (positions) positions.push(index);
+    else positionsByWord.set(word, [index]);
+  });
+
+  const firstPositions = positionsByWord.get(flatWords[0]);
+  if (!firstPositions?.length) return markers;
+  const candidateStarts = firstPositions.length <= ALIGN_LIMITS.candidates
+    ? firstPositions
+    : Array.from({ length: ALIGN_LIMITS.candidates }, (_, index) =>
+      firstPositions[Math.round(index * (firstPositions.length - 1) / (ALIGN_LIMITS.candidates - 1))]
+    );
+
+  type AlignedWord = { startChar: number; endChar: number; index: number };
+  let bestOffsets: AlignedWord[] = [];
+  let bestMatches = -1;
+  let bestSpan = Number.POSITIVE_INFINITY;
+
+  for (const start of candidateStarts) {
+    const offsets: AlignedWord[] = [];
+    let textPosition = start;
     let lastPosition = start;
-    for (
-      let position = start;
-      position < textWords.length && offset < flatWords.length;
-      position += 1
-    ) {
-      if (textWords[position] === flatWords[offset]) {
-        matched += 1;
-        offset += 1;
-        lastPosition = position;
+    // Each word jumps straight to its next occurrence via binary search, so a
+    // candidate costs O(words log words) instead of a full transcript rescan.
+    for (let flatIndex = 0; flatIndex < flatWords.length; flatIndex += 1) {
+      const positions = positionsByWord.get(flatWords[flatIndex]);
+      if (!positions) break;
+      let low = 0;
+      let high = positions.length;
+      while (low < high) {
+        const middle = (low + high) >> 1;
+        if (positions[middle] < textPosition) low = middle + 1;
+        else high = middle;
       }
+      if (low >= positions.length) break;
+      const matchPosition = positions[low];
+      const span = wordPositions[matchPosition];
+      offsets.push({ startChar: span.start, endChar: span.end, index: owners[flatIndex] });
+      lastPosition = matchPosition;
+      textPosition = matchPosition + 1;
     }
-    // Prefer the most matches, then the tightest run of transcript words.
-    const score = matched * 1000 - (lastPosition - start + 1);
-    if (score > bestScore) {
-      bestScore = score;
-      bestStart = start;
+    const spanLength = lastPosition - start + 1;
+    if (offsets.length > bestMatches || (offsets.length === bestMatches && spanLength < bestSpan)) {
+      bestMatches = offsets.length;
+      bestSpan = spanLength;
+      bestOffsets = offsets;
     }
   }
 
-  const wordOffsets: { startChar: number; endChar: number; index: number }[] = [];
-  let position = bestStart;
-  flatWords.forEach((word, flatIndex) => {
-    while (position < textWords.length && textWords[position] !== word) position += 1;
-    if (position >= textWords.length) return;
-    const span = wordPositions[position];
-    wordOffsets.push({ startChar: span.start, endChar: span.end, index: owners[flatIndex] });
-    position += 1;
-  });
+  const findAlignedWord = (position: number): AlignedWord | undefined => {
+    let low = 0;
+    let high = bestOffsets.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (bestOffsets[middle].endChar <= position) low = middle + 1;
+      else high = middle;
+    }
+    return low < bestOffsets.length && bestOffsets[low].startChar <= position
+      ? bestOffsets[low]
+      : undefined;
+  };
 
   return markers.map((marker) => {
     if (marker.type === 'FILLER_SPIKE') {
@@ -455,7 +503,7 @@ export function alignReplays(markers: SessionReplayMarker[], transcript: string,
     if (!snippet) return marker;
     const position = text.indexOf(snippet.slice(0, Math.min(60, snippet.length)));
     if (position < 0) return marker;
-    const hit = wordOffsets.find((word) => position >= word.startChar && position < word.endChar);
+    const hit = findAlignedWord(position);
     if (!hit) return marker;
     return { ...marker, timestampSeconds: Math.round(timings[hit.index].start) };
   });

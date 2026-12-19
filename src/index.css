@@ -1587,6 +1587,7 @@ body {
   stroke-linecap: round;
   vector-effect: non-scaling-stroke;
 }
+.progress-chart polyline.mock-line { stroke: #b0a48f; stroke-dasharray: 5 4; }
 .progress-chart circle { fill: #36584d; stroke: #fff; stroke-width: 2; vector-effect: non-scaling-stroke; }
 .progress-chart circle.mock-point { fill: #b0a48f; }
 

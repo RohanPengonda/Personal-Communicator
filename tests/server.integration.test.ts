@@ -388,6 +388,16 @@ test('server enforces auth/CORS and reports honest progress stats', async (t) =>
     assert.equal(searchResult.items[0].id, 'wildcard-session');
   }
 
+  // Longer terms use the trigram index; a literal phrase with punctuation and
+  // an underscore must still find the same row without a full LIKE scan.
+  const indexedSearch = await fetch(`${base}/api/sessions?search=complete_week`, {
+    headers: { Cookie: cookie }
+  });
+  assert.equal(indexedSearch.status, 200);
+  const indexedResult = await indexedSearch.json();
+  assert.equal(indexedResult.total, 1);
+  assert.equal(indexedResult.items[0].id, 'wildcard-session');
+
   // A corrupt JSON column used to make the whole history request throw 500.
   // Broken rows are now excluded before pagination, and a direct read reports
   // only that row as unreadable.
@@ -422,6 +432,12 @@ test('server enforces auth/CORS and reports honest progress stats', async (t) =>
     headers: { Cookie: cookie }
   });
   assert.equal(statsWithCorruption.status, 200);
+  const corruptStats = await statsWithCorruption.json();
+  // The malformed metrics row is skipped, not averaged in as another zero
+  // clarity score. AI clarity is (4 + 0 + 6) / 3; the invalid row contributes
+  // nothing instead of forcing the average down to (4 + 0 + 0 + 6) / 4.
+  assert.ok(Math.abs(corruptStats.averagesBySource.AI.clarity - (10 / 3)) < 0.001);
+  assert.equal(corruptStats.averagesBySource.MOCK.clarity, 8);
 
   const corruptDetail = await fetch(`${base}/api/sessions/old-ai`, {
     headers: { Cookie: cookie }
@@ -507,6 +523,55 @@ test('server enforces auth/CORS and reports honest progress stats', async (t) =>
     body: new Uint8Array(0)
   });
   assert.equal(emptyRecording.status, 400);
+
+  // Comparison deltas are recomputed from the exact LAG baseline shown beside
+  // the score change, not from a client-stored "last attempt" that may differ.
+  const baselineMetrics = {
+    ...sessionFixture('baseline-delta', new Date().toISOString(), 4, 'AI').metrics,
+    overall: 4, clarity: 4, engagement: 4, storytelling: 4, confidence: 4,
+    fillerWordsCount: 2
+  };
+  const currentMetrics = {
+    ...baselineMetrics,
+    overall: 8, clarity: 8, engagement: 8, storytelling: 8, confidence: 8,
+    fillerWordsCount: 1
+  };
+  const deltaSessions = [
+    {
+      ...sessionFixture('baseline-delta', new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(), 4, 'AI'),
+      metrics: baselineMetrics
+    },
+    {
+      ...sessionFixture('current-delta', new Date(Date.now() + 3 * 60 * 60 * 1000).toISOString(), 8, 'AI'),
+      metrics: currentMetrics,
+      previousAttemptId: 'recent-mock',
+      deltas: {
+        overallChangePct: 999,
+        hookStrengthChangePct: 999,
+        clarityChangePct: 999,
+        fillerReductionPct: 999,
+        emotionalDetailChangePct: 999,
+        endingImpactChangePct: 999
+      }
+    }
+  ];
+  for (const session of deltaSessions) {
+    const saved = await fetch(`${base}/api/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify(session)
+    });
+    assert.equal(saved.status, 200);
+  }
+  const deltaStats = await (await fetch(`${base}/api/sessions/stats`, {
+    headers: { Cookie: cookie }
+  })).json();
+  const deltaComparison = deltaStats.comparisons.find((item: any) => item.id === 'current-delta');
+  assert.ok(deltaComparison);
+  assert.equal(deltaComparison.changePct, 100);
+  assert.equal(deltaComparison.deltas.overallChangePct, 100);
+  assert.equal(deltaComparison.deltas.clarityChangePct, 100);
+  assert.equal(deltaComparison.deltas.fillerReductionPct, 50);
 
   const logout = await fetch(`${base}/api/auth/logout`, {
     method: 'POST',

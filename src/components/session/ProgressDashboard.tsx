@@ -78,6 +78,22 @@ export const ProgressDashboard: React.FC = () => {
     point
   })), [stats.trend]);
 
+  // Only join neighbouring points from the same feedback source. Drawing one
+  // polyline through every point used to imply an AI-to-mock score change.
+  const chartSegments = useMemo(() => chartPoints.reduce<Array<{
+    source: string;
+    points: { x: number; y: number }[];
+  }>>((segments, chartPoint) => {
+    const source = chartPoint.point.source ?? 'UNKNOWN';
+    const current = segments[segments.length - 1];
+    if (!current || current.source !== source) {
+      segments.push({ source, points: [{ x: chartPoint.x, y: chartPoint.y }] });
+    } else {
+      current.points.push({ x: chartPoint.x, y: chartPoint.y });
+    }
+    return segments;
+  }, []), [chartPoints]);
+
   const hasMetricSource = Object.values(stats.averagesBySource[metricSource]).some((value) => value > 0);
 
   return (
@@ -129,9 +145,13 @@ export const ProgressDashboard: React.FC = () => {
               {[2, 4, 6, 8].map((level) => (
                 <line key={level} x1="0" x2="520" y1={140 - level * 13 - 5} y2={140 - level * 13 - 5} />
               ))}
-              {chartPoints.length > 1 && (
-                <polyline points={chartPoints.map((point) => `${point.x},${point.y}`).join(' ')} />
-              )}
+              {chartSegments.map((segment) => segment.points.length > 1 && (
+                <polyline
+                  key={`${segment.source}-${segment.points[0].x}`}
+                  className={segment.source === 'MOCK' ? 'mock-line' : undefined}
+                  points={segment.points.map((point) => `${point.x},${point.y}`).join(' ')}
+                />
+              ))}
               {chartPoints.map(({ x, y, point }) => (
                 <circle
                   key={point.id}

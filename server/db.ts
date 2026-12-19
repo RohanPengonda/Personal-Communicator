@@ -61,6 +61,34 @@ export const SCHEMA_SQL = `
     failures INTEGER NOT NULL,
     locked_until INTEGER NOT NULL
   );
+
+  -- Small key/value table for one-time schema maintenance markers.
+  CREATE TABLE IF NOT EXISTS app_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+
+  -- Trigram FTS gives substring search an index instead of forcing a leading
+  -- %...% LIKE scan over every transcript as history grows. It is an external
+  -- content table, so the sessions row stays the single source of truth.
+  CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
+    transcript, mode_label, context_prompt,
+    content='sessions', content_rowid='rowid', tokenize='trigram'
+  );
+  CREATE TRIGGER IF NOT EXISTS sessions_fts_ai AFTER INSERT ON sessions BEGIN
+    INSERT INTO sessions_fts(rowid, transcript, mode_label, context_prompt)
+    VALUES (new.rowid, new.transcript, new.mode_label, new.context_prompt);
+  END;
+  CREATE TRIGGER IF NOT EXISTS sessions_fts_ad AFTER DELETE ON sessions BEGIN
+    INSERT INTO sessions_fts(sessions_fts, rowid, transcript, mode_label, context_prompt)
+    VALUES ('delete', old.rowid, old.transcript, old.mode_label, old.context_prompt);
+  END;
+  CREATE TRIGGER IF NOT EXISTS sessions_fts_au AFTER UPDATE ON sessions BEGIN
+    INSERT INTO sessions_fts(sessions_fts, rowid, transcript, mode_label, context_prompt)
+    VALUES ('delete', old.rowid, old.transcript, old.mode_label, old.context_prompt);
+    INSERT INTO sessions_fts(rowid, transcript, mode_label, context_prompt)
+    VALUES (new.rowid, new.transcript, new.mode_label, new.context_prompt);
+  END;
 `;
 
 // Progress and History queries filter/sort by these columns. Without them,
@@ -189,9 +217,20 @@ export async function migratePlaintextToEncrypted(file: string, keyHex: string):
       )
       .all() as Array<{ type: string; name: string; sql: string }>;
 
-    for (const object of objects) targetDb.exec(object.sql);
+    // FTS shadow tables are internal and cannot be created directly. The
+    // virtual table and its triggers are safe to recreate from sqlite_master.
+    const isFtsShadow = (object: { type: string; name: string }) =>
+      object.type === 'table' && object.name.startsWith('sessions_fts_');
+    for (const object of objects.filter((object) => !isFtsShadow(object))) {
+      targetDb.exec(object.sql);
+    }
 
-    const tables = objects.filter((object) => object.type === 'table');
+    // FTS virtual tables and their shadow tables are derived from the content
+    // table. Copying their rows would duplicate the index; rebuild it after
+    // the real sessions rows are in place instead.
+    const tables = objects.filter(
+      (object) => object.type === 'table' && !isFtsShadow(object) && object.name !== 'sessions_fts'
+    );
     for (const table of tables) {
       const name = quoteIdentifier(table.name);
       const columns = (sourceDb.prepare(`PRAGMA table_info(${name})`).all() as Array<{ name: string }>)
@@ -209,6 +248,13 @@ export async function migratePlaintextToEncrypted(file: string, keyHex: string):
         for (const row of batch) insert.run(...columns.map((column) => row[column]));
       });
       copy(rows);
+    }
+
+    const hasFts = targetDb
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions_fts'")
+      .get();
+    if (hasFts) {
+      targetDb.exec("INSERT INTO sessions_fts(sessions_fts) VALUES('rebuild')");
     }
 
     const integrity = targetDb.pragma('integrity_check') as Array<{ integrity_check: string }>;
@@ -290,4 +336,16 @@ export async function initDatabase() {
   rawInstance.exec(SCHEMA_SQL);
   ensureColumns(rawInstance);
   rawInstance.exec(INDEX_SQL);
+
+  // Existing databases predate the FTS index. Rebuild it once, then mark it
+  // so later startups do not pay the cost again; triggers keep it current.
+  const ready = rawInstance
+    .prepare("SELECT value FROM app_meta WHERE key = 'sessions_fts_ready'")
+    .get();
+  if (!ready) {
+    rawInstance.exec("INSERT INTO sessions_fts(sessions_fts) VALUES('rebuild')");
+    rawInstance.exec(
+      "INSERT OR REPLACE INTO app_meta(key, value) VALUES('sessions_fts_ready', '1')"
+    );
+  }
 }

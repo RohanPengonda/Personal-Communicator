@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  alignReplays,
   buildProviderAttempts,
   calculateDeltas,
   failureCooldownMs,
@@ -186,4 +187,32 @@ test('deltas report no baseline instead of fabricating improvement', () => {
   assert.equal(deltas.fillerReductionPct, null);
   assert.equal(deltas.emotionalDetailChangePct, null);
   assert.equal(deltas.endingImpactChangePct, null);
+});
+
+test('replay alignment stays bounded and skips oversized transcripts', () => {
+  const marker = {
+    id: 'm-1',
+    timestampSeconds: 0,
+    label: 'Key point',
+    type: 'STRONG_OPENING' as const,
+    textSnippet: 'finish',
+    advice: 'Lead with the result.'
+  };
+
+  // A thousand repeated words used to make every candidate start rescan the
+  // whole transcript. The marker must still align to the unique ending word.
+  const repeated = Array.from({ length: 1000 }, () => 'um').join(' ');
+  const timings = [
+    ...Array.from({ length: 1000 }, (_, index) => ({
+      word: 'um', start: index, end: index + 0.5
+    })),
+    { word: 'finish', start: 1000, end: 1000.6 }
+  ];
+  const aligned = alignReplays([marker], `${repeated} finish`, timings);
+  assert.equal(aligned[0].timestampSeconds, 1000);
+
+  const oversized = alignReplays([marker], `${'word '.repeat(5001)}finish`, [
+    { word: 'finish', start: 12, end: 12.5 }
+  ]);
+  assert.equal(oversized[0].timestampSeconds, 0);
 });

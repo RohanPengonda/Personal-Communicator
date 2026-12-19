@@ -557,6 +557,40 @@ function sanitizeDeltas(value: unknown): SessionDelta | undefined {
   return Object.values(deltas).some((entry) => entry !== null) ? deltas : undefined;
 }
 
+// Comparison cards display the score change from the LAG baseline below. The
+// client's stored deltas may have used a different "last attempt", so recompute
+// them from that exact baseline instead of showing two different comparisons.
+function deltasFromComparisonBaseline(currentJson: unknown, previousJson: unknown): SessionDelta | undefined {
+  const current = parseStoredJson<Record<string, unknown>>(currentJson, {});
+  const previous = parseStoredJson<Record<string, unknown>>(previousJson, {});
+  if (!current || typeof current !== 'object' || Array.isArray(current)) return undefined;
+  if (!previous || typeof previous !== 'object' || Array.isArray(previous)) return undefined;
+
+  const metric = (values: Record<string, unknown>, key: string) => {
+    const value = values[key];
+    return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+  };
+  const pct = (key: string) => {
+    const before = metric(previous, key);
+    return before > 0 ? Math.round(((metric(current, key) - before) / before) * 100) : null;
+  };
+
+  const deltas: SessionDelta = {
+    overallChangePct: pct('overall'),
+    hookStrengthChangePct: pct('engagement'),
+    clarityChangePct: pct('clarity'),
+    fillerReductionPct: metric(previous, 'fillerWordsCount') > 0
+      ? Math.round(
+        ((metric(previous, 'fillerWordsCount') - metric(current, 'fillerWordsCount')) /
+          metric(previous, 'fillerWordsCount')) * 100
+      )
+      : null,
+    emotionalDetailChangePct: pct('storytelling'),
+    endingImpactChangePct: pct('confidence')
+  };
+  return Object.values(deltas).some((entry) => entry !== null) ? deltas : undefined;
+}
+
 function mapSession(row: any) {
   const utterances = parseStoredArray(row.utterances_json);
   const metrics = parseStoredObject(row.metrics_json);
@@ -605,7 +639,9 @@ app.get('/api/sessions', async (req, res) => {
     const pageSize = Math.min(100, Math.max(1, Number(req.query.pageSize) || 10));
     const mode = typeof req.query.mode === 'string' && req.query.mode !== 'ALL'
       ? req.query.mode : '';
-    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    // Bound the term so a huge query cannot turn the FTS lookup into a large
+    // trigram expansion of its own.
+    const search = (typeof req.query.search === 'string' ? req.query.search.trim() : '').slice(0, 200);
     const sortBy = ['date', 'score', 'duration'].includes(String(req.query.sortBy))
       ? String(req.query.sortBy) : 'date';
     const scoreMin = Number(req.query.scoreMin);
@@ -617,11 +653,20 @@ app.get('/api/sessions', async (req, res) => {
     const params: any[] = [];
     if (mode) { clauses.push('mode = ?'); params.push(mode); }
     if (search) {
-      // Escape user-supplied LIKE wildcards so "%" and "_" are searched as
-      // literal characters instead of matching every row.
-      const like = `%${escapeLike(search.toLowerCase())}%`;
-      clauses.push(`(LOWER(transcript) LIKE ? ESCAPE '\\' OR LOWER(mode_label) LIKE ? ESCAPE '\\' OR LOWER(context_prompt) LIKE ? ESCAPE '\\')`);
-      params.push(like, like, like);
+      if (search.length >= 3) {
+        // FTS5's trigram tokenizer indexes substrings, so normal searches use
+        // the index instead of a leading %...% LIKE full scan. Quoting the
+        // whole term keeps FTS operators literal; doubled quotes are safe.
+        const phrase = `"${search.replace(/"/g, '""')}"`;
+        clauses.push('rowid IN (SELECT rowid FROM sessions_fts WHERE sessions_fts MATCH ?)');
+        params.push(phrase);
+      } else {
+        // Trigram matching needs at least three characters. Very short (and
+        // punctuation-only) queries still use the escaped literal fallback.
+        const like = `%${escapeLike(search.toLowerCase())}%`;
+        clauses.push(`(LOWER(transcript) LIKE ? ESCAPE '\\' OR LOWER(mode_label) LIKE ? ESCAPE '\\' OR LOWER(context_prompt) LIKE ? ESCAPE '\\')`);
+        params.push(like, like, like);
+      }
     }
     if (Number.isFinite(scoreMin)) { clauses.push('score >= ?'); params.push(scoreMin); }
     if (Number.isFinite(scoreMax)) { clauses.push('score <= ?'); params.push(scoreMax); }
@@ -724,13 +769,17 @@ app.get('/api/sessions/stats', async (_req, res) => {
       };
     });
 
+    // AVG ignores NULL, so a missing/non-numeric metric is excluded from the
+    // average instead of being counted as a zero score.
+    const metricAverageSql = (key: string, sourceFilter = '') =>
+      `AVG(CASE WHEN ${sourceFilter}json_valid(metrics_json) THEN ` +
+      `CASE WHEN json_type(metrics_json, '$.${key}') IN ('integer', 'real') ` +
+      `THEN CAST(json_extract(metrics_json, '$.${key}') AS REAL) END END)`;
     const averageColumns = [
-      ...STAT_METRIC_KEYS.map((key) =>
-        `AVG(CASE WHEN json_valid(metrics_json) THEN CAST(COALESCE(json_extract(metrics_json, '$.${key}'), 0) AS REAL) END) AS all_${key}`
-      ),
+      ...STAT_METRIC_KEYS.map((key) => `${metricAverageSql(key)} AS all_${key}`),
       ...STAT_METRIC_KEYS.flatMap((key) => STAT_SOURCES.map((source) => {
         const prefix = source.key.toLowerCase();
-        return `AVG(CASE WHEN ${source.sql} AND json_valid(metrics_json) THEN CAST(COALESCE(json_extract(metrics_json, '$.${key}'), 0) AS REAL) END) AS ${prefix}_${key}`;
+        return `${metricAverageSql(key, `${source.sql} AND `)} AS ${prefix}_${key}`;
       }))
     ];
     const averageRow: any = await database.get(
@@ -749,15 +798,19 @@ app.get('/api/sessions/stats', async (_req, res) => {
     // LAG partitions by source as well as mode, so AI feedback is never
     // compared against the local mock evaluator's scores.
     const comparisonRows = await database.all(`
-      SELECT id, mode, timestamp, score, previous_score, deltas_json,
+      SELECT id, mode, timestamp, score, previous_score, metrics_json, previous_metrics_json,
              evaluation_source AS source, sort_rowid
       FROM (
-        SELECT id, mode, timestamp, score, deltas_json, evaluation_source,
+        SELECT id, mode, timestamp, score, metrics_json, evaluation_source,
                rowid AS sort_rowid,
                LAG(score) OVER (
                  PARTITION BY mode, COALESCE(evaluation_source, 'UNKNOWN')
                  ORDER BY timestamp ASC, rowid ASC
-               ) AS previous_score
+               ) AS previous_score,
+               LAG(metrics_json) OVER (
+                 PARTITION BY mode, COALESCE(evaluation_source, 'UNKNOWN')
+                 ORDER BY timestamp ASC, rowid ASC
+               ) AS previous_metrics_json
         FROM sessions
       )
       WHERE previous_score IS NOT NULL
@@ -768,7 +821,7 @@ app.get('/api/sessions/stats', async (_req, res) => {
       const source = normalizeSource(row.source);
       const score = Number(row.score);
       const previousScore = Number(row.previous_score);
-      const deltas = sanitizeDeltas(row.deltas_json);
+      const deltas = deltasFromComparisonBaseline(row.metrics_json, row.previous_metrics_json);
       return {
         id: row.id,
         mode: row.mode as TrainingMode,
