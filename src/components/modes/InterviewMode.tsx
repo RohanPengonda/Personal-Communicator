@@ -531,6 +531,33 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
 
       if (!aliveRef.current) return;
 
+      // Per-question scores come from the same interview turn evaluation the user
+      // already saw. Reconcile the final score to their average so the summary
+      // cannot contradict the turn-by-turn scores.
+      const scoredQa = qa.filter(
+        (item): item is InterviewQa & { score: number } => typeof item.score === 'number' && Number.isFinite(item.score)
+      );
+      const overallScore = scoredQa.length > 0
+        ? Math.round((scoredQa.reduce((sum, item) => sum + item.score, 0) / scoredQa.length) * 10) / 10
+        : evalResult.score;
+      const reconciledMetrics = {
+        ...evalResult.metrics,
+        overall: overallScore,
+        responseRelevance: overallScore
+      };
+      const reconciledDeltas = previousAttemptSession
+        ? {
+            overallChangePct: previousAttemptSession.metrics.overall > 0
+              ? Math.round(((overallScore - previousAttemptSession.metrics.overall) / previousAttemptSession.metrics.overall) * 100)
+              : null,
+            hookStrengthChangePct: evalResult.deltas?.hookStrengthChangePct ?? null,
+            clarityChangePct: evalResult.deltas?.clarityChangePct ?? null,
+            fillerReductionPct: evalResult.deltas?.fillerReductionPct ?? null,
+            emotionalDetailChangePct: evalResult.deltas?.emotionalDetailChangePct ?? null,
+            endingImpactChangePct: evalResult.deltas?.endingImpactChangePct ?? null
+          }
+        : evalResult.deltas;
+
       const sessionId = `sess-${crypto.randomUUID()}`;
       const recording = finalRecordingRef.current;
       finalRecordingRef.current = null;
@@ -565,13 +592,13 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
         targetAudience: roleRef.current,
         transcript,
         utterances,
-        score: evalResult.score,
-        metrics: evalResult.metrics,
+        score: overallScore,
+        metrics: reconciledMetrics,
         replays: evalResult.replays,
         whyCoaching: evalResult.whyCoaching,
         attemptNumber: previousAttemptSession ? previousAttemptSession.attemptNumber + 1 : 1,
         previousAttemptId: previousAttemptSession?.id,
-        deltas: evalResult.deltas,
+        deltas: reconciledDeltas,
         oneThingToPractice: evalResult.oneThingToPractice,
         mediaUrl,
         mediaKind: recording ? mediaKindRef.current : undefined,
