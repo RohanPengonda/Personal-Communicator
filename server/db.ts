@@ -1,10 +1,9 @@
 import Database from 'better-sqlite3-multiple-ciphers';
 import { existsSync } from 'node:fs';
 import { open, rename, rm } from 'node:fs/promises';
-import path from 'node:path';
-import { deriveSqliteKeyHex, getDataKey, keyFilePath } from './dataKey.ts';
+import { deriveSqliteKeyHex, getDataKey, getKeyFilePath } from './dataKey.ts';
+import { databasePath } from './paths.ts';
 
-const dbPath = path.resolve(process.cwd(), 'communication_agent.db');
 const SQLITE_HEADER = Buffer.from('SQLite format 3\0', 'latin1');
 
 type RawDatabase = InstanceType<typeof Database>;
@@ -129,7 +128,7 @@ function openEncryptedDatabase(file: string): RawDatabase {
     }
     throw new Error(
       `Could not unlock the encrypted database at ${file}. ` +
-        `Check DB_ENCRYPTION_KEY and ${keyFilePath()}. (${(error as Error).message})`
+        `Check DB_ENCRYPTION_KEY and ${getKeyFilePath()}. (${(error as Error).message})`
     );
   }
   return raw;
@@ -180,9 +179,9 @@ async function ensureEncryptedDatabaseFile(file: string) {
 
   // Never generate a fresh key for an already-encrypted database: that would
   // silently replace the only way to read the data with a key that cannot.
-  if (!process.env.DB_ENCRYPTION_KEY?.trim() && !existsSync(keyFilePath())) {
+  if (!process.env.DB_ENCRYPTION_KEY?.trim() && !existsSync(getKeyFilePath())) {
     throw new Error(
-      `The database at ${file} is encrypted, but ${keyFilePath()} is missing. ` +
+      `The database at ${file} is encrypted, but ${getKeyFilePath()} is missing. ` +
         'Restore the key file or set DB_ENCRYPTION_KEY to the secret used to create it.'
     );
   }
@@ -321,13 +320,21 @@ function ensureColumns(raw: RawDatabase) {
 
 export async function getDb(): Promise<DatabaseApi> {
   if (!dbInstance) {
-    await ensureEncryptedDatabaseFile(dbPath);
-    const raw = openEncryptedDatabase(dbPath);
+    await ensureEncryptedDatabaseFile(databasePath);
+    const raw = openEncryptedDatabase(databasePath);
     raw.pragma('journal_mode = WAL');
     rawInstance = raw;
     dbInstance = wrapRawDatabase(raw);
   }
   return dbInstance;
+}
+
+export async function closeDb(): Promise<void> {
+  if (!dbInstance) return;
+  const database = dbInstance;
+  dbInstance = null;
+  rawInstance = null;
+  await database.close();
 }
 
 export async function initDatabase() {

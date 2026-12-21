@@ -5,9 +5,11 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypt
 import path from 'path';
 import { createWriteStream, existsSync } from 'fs';
 import { mkdir, rename, stat, unlink } from 'fs/promises';
+import { createServer } from 'node:http';
 import { Transform } from 'stream';
 import { pipeline } from 'stream/promises';
-import { getDb, initDatabase } from './db.ts';
+import { closeDb, getDb, initDatabase } from './db.ts';
+import { distDir, recordingsDir } from './paths.ts';
 import { createRateLimiter } from './rateLimit.ts';
 import {
   createRecordingEncryptor,
@@ -51,8 +53,6 @@ if (trustProxy) {
 
 const PORT = Number(process.env.PORT || 3001);
 const HOST = process.env.HOST || '127.0.0.1';
-const recordingsDir = path.resolve(process.cwd(), 'recordings');
-const distDir = path.resolve(process.cwd(), 'dist');
 const retentionDays = Number(process.env.RECORDING_RETENTION_DAYS || 30);
 const appPasscode = process.env.APP_PASSCODE || '';
 
@@ -1213,11 +1213,33 @@ async function start() {
   await initDatabase();
   const removed = await cleanupExpiredRecordings();
   if (removed > 0) console.log(`Removed ${removed} expired recording(s).`);
-  app.listen(PORT, HOST, () => {
+  const httpServer = createServer(app);
+  httpServer.listen(PORT, HOST, () => {
     const mode = existsSync(path.join(distDir, 'index.html')) ? 'app + API' : 'API only';
     const gate = appPasscode ? ' (passcode required)' : '';
     console.log(`Communication Coach ${mode} listening on http://${HOST}:${PORT}${gate}`);
   });
+
+  let shuttingDown = false;
+  const shutdown = (signal: NodeJS.Signals) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}; shutting down.`);
+    const forceExit = setTimeout(() => process.exit(1), 5000);
+    forceExit.unref();
+    httpServer.close(async (closeError) => {
+      try {
+        if (closeError) throw closeError;
+        await closeDb();
+        process.exit(0);
+      } catch (error) {
+        console.error('Shutdown failed:', error);
+        process.exit(1);
+      }
+    });
+  };
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
 }
 
 start().catch((error) => {

@@ -1,0 +1,13 @@
+@theme {
+  --color-surface-50: #faf9f6;
+  --color-surface-100: #f2efe8;
+  --color-surface-800: #3d4650;
+  --color-surface-900: #26313a;
+  --color-surface-950: #172127;
+  --color-brand-400: #607a72;
+  --color-brand-500: #4d695f;
+  --color-brand-600: #40584f;
+  --font-sans: 'Inter', 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', monospace;
+}
+

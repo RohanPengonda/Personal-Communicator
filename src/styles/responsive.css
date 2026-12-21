@@ -1,0 +1,74 @@
+@media (max-width: 760px) {
+  .practice-header {
+    min-height: 112px;
+    padding: 20px;
+  }
+  .practice-header h1 { font-size: 23px; }
+  .practice-header p:last-child { max-width: 260px; }
+  .timer-card { min-width: 92px; }
+  .live-grid,
+  .interview-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .camera-card,
+  .camera-card video {
+    height: 340px;
+    min-height: 340px;
+  }
+  .coach-panel { min-height: 380px; }
+  .practice-header-icon { display: none; }
+  .question-list { min-height: auto; }
+  .answer-card { min-height: 380px; }
+  .answer-top p { font-size: 16px; }
+}
+
+@media (max-width: 760px) {
+  .result-header {
+    align-items: flex-start;
+    padding: 20px;
+  }
+  .result-header h1 { font-size: 23px; }
+  .result-score {
+    min-width: 84px;
+  }
+  .result-metrics {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .result-metrics div {
+    border-right: 0;
+    border-bottom: 1px solid #ebe7de;
+  }
+  .result-metrics div:last-child {
+    grid-column: 1 / -1;
+    border-bottom: 0;
+  }
+}
+
+@media (max-width: 760px) {
+  .app-header-inner { height: 64px; padding: 0 14px; }
+  .brand-name { display: none; }
+  .app-header nav button { padding-left: 10px; padding-right: 10px; }
+  .app-shell main { padding: 16px 12px 28px; }
+  .conversation-layout,
+  .conversation-layout:has(.conversation-history) {
+    height: calc(100vh - 112px);
+    min-height: 500px;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .conversation-history {
+    position: absolute;
+    z-index: 20;
+    top: 80px;
+    bottom: 28px;
+    left: 12px;
+    width: min(280px, calc(100vw - 24px));
+  }
+  .conversation-panel { grid-template-rows: 70px minmax(0, 1fr) 72px; }
+  .conversation-header { padding: 12px 14px; }
+  .conversation-header h1 { font-size: 18px; }
+  .secondary-button span { display: none; }
+  .chat-scroll { padding: 20px 12px; }
+  .chat-bubble { max-width: 82%; }
+  .composer { padding: 12px; }
+}
+

@@ -1,0 +1,15 @@
+@media (max-width: 760px) {
+  .history-layout { grid-template-columns: minmax(0, 1fr); }
+  .session-list { max-height: 240px; }
+  .result-replay { grid-template-columns: minmax(0, 1fr); }
+  .result-replay video { max-height: 260px; }
+  .session-video { max-height: 260px; }
+  .interview-camera { min-height: 170px; }
+  .interview-camera video { height: 170px; min-height: 170px; }
+  .interview-setup,
+  .interview-chat-layout { grid-template-columns: minmax(0, 1fr); }
+  .interview-side { grid-template-columns: minmax(0, 1fr); }
+  .interview-side .camera-card,
+  .interview-side .camera-card video { min-height: 180px; height: 180px; }
+}
+

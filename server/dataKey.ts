@@ -1,13 +1,12 @@
 import { createHmac, randomBytes, scryptSync } from 'node:crypto';
 import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
-import path from 'node:path';
+import { keyFilePath } from './paths.ts';
 
 // A single master secret protects the SQLite database and every recording.
 // It comes from DB_ENCRYPTION_KEY when configured; otherwise a random key is
 // generated once and kept next to the database so the app keeps working after
 // a restart. Separate purpose-specific keys are derived from it so the same
 // bytes are never reused for two different ciphers.
-const KEY_FILE_NAME = 'communication_agent.key';
 const PASSPHRASE_SALT = 'paic-data-key-v1';
 
 let cached: Buffer | null = null;
@@ -24,12 +23,12 @@ export function deriveRecordingKey(master: Buffer): Buffer {
   return createHmac('sha256', master).update('paic-recordings-v1').digest();
 }
 
-export function keyFilePath(): string {
-  return path.resolve(process.cwd(), KEY_FILE_NAME);
+export function getKeyFilePath(): string {
+  return keyFilePath;
 }
 
 function readOrCreateKeyFile(): Buffer {
-  const file = keyFilePath();
+  const file = getKeyFilePath();
   if (existsSync(file)) {
     const raw = readFileSync(file, 'utf8').trim();
     if (!/^[0-9a-f]{64}$/i.test(raw)) {

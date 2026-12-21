@@ -1,0 +1,144 @@
+body {
+  background: #f4f1ea;
+  color: #20272b;
+  font-family: var(--font-sans);
+  min-height: 100vh;
+  overflow-x: hidden;
+}
+
+/* Custom Scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #ece8df;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #b7b0a3;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #475569;
+}
+
+/* Glassmorphism effects */
+.glass-panel {
+  background: rgba(15, 23, 42, 0.75);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.glass-panel-hover {
+  transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.glass-panel-hover:hover {
+  background: rgba(30, 41, 59, 0.85);
+  border-color: rgba(16, 185, 129, 0.3);
+  transform: translateY(-2px);
+  box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.5), 0 0 15px rgba(16, 185, 129, 0.15);
+}
+
+.glass-card-accent {
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.1) 0%, rgba(15, 23, 42, 0.8) 100%);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(16, 185, 129, 0.25);
+}
+
+.text-gradient {
+  background-clip: text;
+  -webkit-background-clip: text;
+  color: transparent;
+  background-image: linear-gradient(to right, #34d399, #5eead4, #06b6d4);
+}
+
+.app-shell {
+  min-height: 100vh;
+  background: radial-gradient(circle at 15% 10%, rgba(177, 155, 119, 0.10), transparent 24rem), #f4f1ea;
+  color: #20272b;
+}
+
+.app-header {
+  position: sticky;
+  top: 0;
+  z-index: 50;
+  border-bottom: 1px solid rgba(91, 82, 66, 0.12);
+  background: rgba(250, 248, 243, 0.92);
+  backdrop-filter: blur(18px);
+}
+
+.app-header-inner {
+  max-width: 1180px;
+  height: 72px;
+  margin: 0 auto;
+  padding: 0 32px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+}
+
+.brand-mark {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+  display: grid;
+  place-items: center;
+  color: #faf8f3;
+  background: #36584d;
+  box-shadow: 0 6px 16px rgba(54, 88, 77, 0.16);
+}
+
+.brand-name {
+  color: #263238;
+  font-family: Georgia, 'Times New Roman', serif;
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.app-header nav {
+  padding: 4px;
+  border: 1px solid rgba(91, 82, 66, 0.12);
+  border-radius: 12px;
+  background: #f7f5ef;
+}
+
+.app-header nav button {
+  color: #687067;
+  border: 0;
+  border-radius: 8px;
+}
+
+.app-header nav button[class*="bg-emerald-500"] {
+  color: #fff;
+  background: #36584d;
+  box-shadow: 0 4px 12px rgba(54, 88, 77, 0.15);
+}
+
+.app-shell main {
+  max-width: 1180px;
+  min-height: calc(100vh - 72px);
+  padding-top: 32px;
+  padding-bottom: 48px;
+  color: #20272b;
+}
+
+.glass-panel,
+.glass-card-accent {
+  background: rgba(255, 255, 252, 0.92);
+  border: 1px solid rgba(91, 82, 66, 0.13);
+  box-shadow: 0 12px 32px rgba(72, 67, 56, 0.06);
+  backdrop-filter: blur(12px);
+  color: #20272b;
+}
+
+.glass-card-accent {
+  background: linear-gradient(135deg, rgba(236, 239, 230, 0.95), rgba(255, 255, 252, 0.96));
+}
+

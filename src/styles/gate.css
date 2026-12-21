@@ -1,0 +1,60 @@
+/* Passcode gate */
+.gate-shell {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: radial-gradient(circle at 50% 0%, #eef2ea 0%, #f7f5ef 60%);
+}
+
+.gate-card {
+  width: min(100%, 380px);
+  display: grid;
+  gap: 14px;
+  padding: 32px;
+  border: 1px solid rgba(91, 82, 66, 0.13);
+  border-radius: 18px;
+  background: rgba(255, 255, 252, 0.96);
+  box-shadow: 0 24px 60px rgba(72, 67, 56, 0.1);
+}
+
+.gate-icon {
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  border-radius: 12px;
+  background: #edf2ed;
+  color: #36584d;
+}
+
+.gate-card h1 {
+  margin: 0;
+  color: #263238;
+  font-family: Georgia, 'Times New Roman', serif;
+  font-size: 26px;
+}
+
+.gate-card p { margin: 0; color: #777f77; font-size: 13px; line-height: 1.5; }
+.gate-card label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid #e7e2d7;
+  border-radius: 10px;
+  background: #faf9f5;
+  color: #92978f;
+}
+.gate-card label input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: #35403d;
+  font-size: 14px;
+}
+.gate-error { color: #b94b45 !important; font-size: 12px !important; }
+
+/* History additions */
