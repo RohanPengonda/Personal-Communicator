@@ -1,28 +1,41 @@
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 
 const isWindows = process.platform === 'win32';
-// Start npm's JavaScript entry point directly. On Windows, invoking `npm` goes
-// through a cmd.exe shim; killing that wrapper used to leave the node/vite
-// children alive and holding on to the dev ports.
-const npmRootResult = spawnSync(isWindows ? 'npm.cmd' : 'npm', ['root', '-g'], {
-  encoding: 'utf8',
-  shell: isWindows
-});
-const npmRoot = npmRootResult.stdout?.trim();
-if (!npmRoot) {
-  throw new Error(`Could not locate the global npm installation. ${npmRootResult.stderr?.trim() ?? ''}`);
+
+// Prefer npm's JS entry point so we can spawn node directly. When that isn't
+// discoverable, fall back to the npm command but still kill the full process
+// tree on Windows (that was the original orphaned-port bug).
+function resolveNpmInvocation() {
+  const fromEnv = process.env.npm_execpath?.trim();
+  if (fromEnv && existsSync(fromEnv)) {
+    if (fromEnv.toLowerCase().endsWith('.js')) {
+      return { command: process.execPath, prefixArgs: [fromEnv], shell: false };
+    }
+    // Some installs expose a shim path; run it directly.
+    return { command: fromEnv, prefixArgs: [], shell: isWindows };
+  }
+
+  const besideNode = path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js');
+  if (existsSync(besideNode)) {
+    return { command: process.execPath, prefixArgs: [besideNode], shell: false };
+  }
+
+  // Last resort: works when npm is on PATH. Tree-kill below prevents orphans.
+  return { command: isWindows ? 'npm.cmd' : 'npm', prefixArgs: [], shell: isWindows };
 }
-const npmCli = path.join(npmRoot, 'npm', 'bin', 'npm-cli.js');
-const command = process.execPath;
+
+const npm = resolveNpmInvocation();
 const children = [];
 
 for (const script of ['server', 'dev']) {
-  const args = [npmCli, 'run', script];
-  const child = spawn(command, args, {
+  const args = [...npm.prefixArgs, 'run', script];
+  const child = spawn(npm.command, args, {
     stdio: 'inherit',
     env: process.env,
-    windowsHide: true
+    windowsHide: true,
+    shell: npm.shell
   });
   child.devScript = script;
   children.push(child);

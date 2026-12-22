@@ -4,7 +4,7 @@ import cors from 'cors';
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import path from 'path';
 import { createWriteStream, existsSync } from 'fs';
-import { mkdir, rename, stat, unlink } from 'fs/promises';
+import { mkdir, readdir, rename, rm, stat, unlink } from 'fs/promises';
 import { createServer } from 'node:http';
 import { Transform } from 'stream';
 import { pipeline } from 'stream/promises';
@@ -392,22 +392,50 @@ async function removeRecording(mediaUrl?: string | null) {
 }
 
 async function cleanupExpiredRecordings() {
-  if (!Number.isFinite(retentionDays) || retentionDays <= 0) return 0;
-
   const database = await getDb();
-  const rows = await database.all(
-    'SELECT id, timestamp, media_url FROM sessions WHERE media_url IS NOT NULL'
-  );
-  const cutoff = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
   let removed = 0;
 
-  for (const row of rows) {
-    if (new Date(row.timestamp).getTime() < cutoff) {
-      await removeRecording(row.media_url);
-      await database.run('UPDATE sessions SET media_url = NULL WHERE id = ?', [row.id]);
-      removed += 1;
+  if (Number.isFinite(retentionDays) && retentionDays > 0) {
+    const rows = await database.all(
+      'SELECT id, timestamp, media_url FROM sessions WHERE media_url IS NOT NULL'
+    );
+    const cutoff = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
+
+    for (const row of rows) {
+      if (new Date(row.timestamp).getTime() < cutoff) {
+        await removeRecording(row.media_url);
+        await database.run('UPDATE sessions SET media_url = NULL WHERE id = ?', [row.id]);
+        removed += 1;
+      }
     }
   }
+
+  // Remove orphaned recording files that no session references. This happens
+  // when an upload succeeded but the session save failed. Only touch files old
+  // enough that they cannot belong to an in-flight upload/save.
+  const orphanCutoff = Date.now() - 60 * 60 * 1000;
+  const referenced = new Set<string>();
+  const rows = await database.all('SELECT media_url FROM sessions WHERE media_url IS NOT NULL');
+  for (const row of rows as Array<{ media_url?: string | null }>) {
+    const file = recordingPath(row.media_url);
+    if (file) referenced.add(path.basename(file).toLowerCase());
+  }
+
+  try {
+    const entries = await readdir(recordingsDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isFile() || !RECORDING_NAME.test(entry.name)) continue;
+      if (referenced.has(entry.name.toLowerCase())) continue;
+      const file = path.join(recordingsDir, entry.name);
+      const info = await stat(file).catch(() => null);
+      if (!info || info.mtimeMs > orphanCutoff) continue;
+      await rm(file, { force: true });
+      removed += 1;
+    }
+  } catch {
+    // recordings dir may not exist yet
+  }
+
   return removed;
 }
 
@@ -459,12 +487,14 @@ app.get('/api/storage', async (_req, res) => {
   try {
     const database = await getDb();
     const rows = await database.all('SELECT media_url FROM sessions WHERE media_url IS NOT NULL');
+    const referenced = new Set<string>();
     let bytes = 0;
     let count = 0;
 
     for (const row of rows) {
       const file = recordingPath(row.media_url);
       if (!file) continue;
+      referenced.add(path.basename(file).toLowerCase());
       try {
         const info = await stat(file);
         bytes += info.size;
@@ -473,6 +503,23 @@ app.get('/api/storage', async (_req, res) => {
         // File missing — the next cleanup pass will clear its reference.
       }
     }
+
+    // Include orphaned files (uploaded but never linked to a saved session) so
+    // storage is not undercounted and users can see why disk is used.
+    try {
+      const entries = await readdir(recordingsDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isFile() || !RECORDING_NAME.test(entry.name)) continue;
+        if (referenced.has(entry.name.toLowerCase())) continue;
+        const info = await stat(path.join(recordingsDir, entry.name)).catch(() => null);
+        if (!info) continue;
+        bytes += info.size;
+        count += 1;
+      }
+    } catch {
+      // recordings dir may not exist yet
+    }
+
     res.json({ bytes, count, retentionDays });
   } catch (error) {
     res.status(500).json({ error: (error as Error).message });
@@ -893,6 +940,7 @@ app.post('/api/sessions', async (req, res) => {
   try {
     const session = validateSessionPayload(req.body);
     const database = await getDb();
+    const existing = await database.get('SELECT media_url FROM sessions WHERE id = ?', [session.id]) as { media_url?: string | null } | undefined;
     await database.run(`
       INSERT INTO sessions (
         id, timestamp, mode, mode_label, duration_seconds, context_prompt, target_audience,
@@ -900,6 +948,28 @@ app.post('/api/sessions', async (req, res) => {
         attempt_number, previous_attempt_id, deltas_json, one_thing_to_practice, media_url,
         media_kind, evaluation_source, word_timings_json, interview_qa_json
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        timestamp = excluded.timestamp,
+        mode = excluded.mode,
+        mode_label = excluded.mode_label,
+        duration_seconds = excluded.duration_seconds,
+        context_prompt = excluded.context_prompt,
+        target_audience = excluded.target_audience,
+        transcript = excluded.transcript,
+        score = excluded.score,
+        utterances_json = excluded.utterances_json,
+        metrics_json = excluded.metrics_json,
+        replays_json = excluded.replays_json,
+        why_coaching_json = excluded.why_coaching_json,
+        attempt_number = excluded.attempt_number,
+        previous_attempt_id = excluded.previous_attempt_id,
+        deltas_json = excluded.deltas_json,
+        one_thing_to_practice = excluded.one_thing_to_practice,
+        media_url = excluded.media_url,
+        media_kind = excluded.media_kind,
+        evaluation_source = excluded.evaluation_source,
+        word_timings_json = excluded.word_timings_json,
+        interview_qa_json = excluded.interview_qa_json
     `, [
       session.id,
       session.timestamp,
@@ -924,6 +994,11 @@ app.post('/api/sessions', async (req, res) => {
       session.wordTimings ? JSON.stringify(session.wordTimings) : null,
       session.interviewQa ? JSON.stringify(session.interviewQa) : null
     ]);
+    const oldUrl = existing?.media_url ?? null;
+    const newUrl = session.mediaUrl ?? null;
+    if (oldUrl && oldUrl !== newUrl) {
+      await removeRecording(oldUrl);
+    }
     res.json({ success: true, id: session.id });
   } catch (error) {
     if (error instanceof ValidationError) {
