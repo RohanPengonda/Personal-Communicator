@@ -9,11 +9,13 @@ import { Video, VideoOff, Mic, Square, Sparkles, Activity, AlertCircle, Eye } fr
 interface LiveCoachModeProps {
   onSessionComplete: (session: Session) => void;
   previousAttemptSession?: Session | null;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
   onSessionComplete,
-  previousAttemptSession
+  previousAttemptSession,
+  onDirtyChange
 }) => {
   const [isRecording, setIsRecording] = useState(false);
   const [transcript, setTranscript] = useState('');
@@ -33,6 +35,13 @@ export const LiveCoachMode: React.FC<LiveCoachModeProps> = ({
   const recorderRef = useRef<SessionRecorder | null>(null);
   const speechTrackerRef = useRef<SpeechTracker | null>(null);
   const wordTimingsRef = useRef<WordTiming[]>([]);
+
+  useEffect(() => {
+    const hasDraft = transcript.trim().length > 0 || interimText.trim().length > 0;
+    onDirtyChange?.(isRecording || isAnalyzing || hasDraft);
+  }, [interimText, isAnalyzing, isRecording, onDirtyChange, transcript]);
+
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
   const timerRef = useRef<number | null>(null);
   const mediaKindRef = useRef<'video' | 'audio'>('audio');
 

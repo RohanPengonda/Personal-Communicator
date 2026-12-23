@@ -8,6 +8,7 @@ import { History, Mic, MicOff, Plus, Trash2 } from 'lucide-react';
 interface Props {
   onSessionComplete: (session: Session) => void;
   previousAttemptSession?: Session | null;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 const createId = (prefix: string) => `${prefix}-${crypto.randomUUID()}`;
@@ -20,7 +21,7 @@ const createInitialMessage = (): Utterance => ({
   text: 'Hello. What would you like to talk about today?'
 });
 
-export const ConversationMode: React.FC<Props> = ({ onSessionComplete, previousAttemptSession }) => {
+export const ConversationMode: React.FC<Props> = ({ onSessionComplete, previousAttemptSession, onDirtyChange }) => {
   const [utterances, setUtterances] = useState<Utterance[]>(() => [createInitialMessage()]);
   const [liveTranscript, setLiveTranscript] = useState('');
   const [isThinking, setIsThinking] = useState(false);
@@ -29,6 +30,14 @@ export const ConversationMode: React.FC<Props> = ({ onSessionComplete, previousA
   const [voiceEnabled, setVoiceEnabled] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [conversations, setConversations] = useState<SavedConversation[]>([]);
+
+  useEffect(() => {
+    const hasUserTurn = utterances.some((u) => u.speaker === 'USER' && u.text.trim());
+    const hasDraft = isListening || isThinking || liveTranscript.trim().length > 0 || hasUserTurn;
+    onDirtyChange?.(hasDraft);
+  }, [isListening, isThinking, liveTranscript, onDirtyChange, utterances]);
+
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
   const [conversationId, setConversationId] = useState(() => `conversation-${crypto.randomUUID()}`);
   const [showHistory, setShowHistory] = useState(false);
   const [saveError, setSaveError] = useState('');

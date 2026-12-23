@@ -57,9 +57,10 @@ interface ChatItem {
 interface Props {
   onSessionComplete: (session: Session) => void;
   previousAttemptSession?: Session | null;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
-export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAttemptSession }) => {
+export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAttemptSession, onDirtyChange }) => {
   const [selectedRole, setSelectedRole] = useState(ROLES[0]);
   const [setupText, setSetupText] = useState('');
   const [phase, setPhase] = useState<'setup' | 'chat'>('setup');
@@ -74,6 +75,13 @@ export const InterviewMode: React.FC<Props> = ({ onSessionComplete, previousAtte
   const [cameraEnabled, setCameraEnabled] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    const hasDraft = phase === 'chat' || isListening || isThinking || liveTranscript.trim().length > 0 || chat.some((item) => item.kind === 'answer' && item.text.trim().length > 0);
+    onDirtyChange?.(hasDraft);
+  }, [chat, isListening, isThinking, liveTranscript, onDirtyChange, phase]);
+
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
 
   const hasSpeechSupport = useState(() =>
     !!(window as any).SpeechRecognition || !!(window as any).webkitSpeechRecognition

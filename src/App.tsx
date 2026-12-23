@@ -10,116 +10,178 @@ import { ProgressDashboard } from './components/session/ProgressDashboard';
 import { api } from './services/api';
 import { UNAUTHORIZED_EVENT } from './services/auth';
 
+const EMPTY_DIRTY_MODES: Record<TrainingMode, boolean> = {
+  LIVE_COACH: false,
+  CONVERSATION: false,
+  INTERVIEW: false
+};
+
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<ActiveTab>('LIVE_COACH');
   const [completedSession, setCompletedSession] = useState<Session | null>(null);
   const [activeMode, setActiveMode] = useState<TrainingMode | null>('LIVE_COACH');
   const [lastSessions, setLastSessions] = useState<Partial<Record<TrainingMode, Session>>>({});
   const [needsLogin, setNeedsLogin] = useState(false);
-  const [authEpoch, setAuthEpoch] = useState(0);
-  const [saveError, setSaveError] = useState('');
+  const [authError, setAuthError] = useState('');
+  const [dirtyModes, setDirtyModes] = useState<Record<TrainingMode, boolean>>(EMPTY_DIRTY_MODES);
+
+  const hasUnsavedWork = Object.values(dirtyModes).some(Boolean);
 
   useEffect(() => {
-    void api.getAuthStatus()
-      .then((status) => {
-        if (status.enabled && !status.authenticated) setNeedsLogin(true);
-      })
-      .catch((error) => {
-        if ((error as Error)?.name !== 'AbortError') {
-          console.warn('Could not check auth status:', error);
-        }
-      });
-    const onUnauthorized = () => setNeedsLogin(true);
-    window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
-    return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
+    void (async () => {
+      try {
+        const status = await api.getAuthStatus();
+        setNeedsLogin(!status.authenticated);
+        setAuthError('');
+      } catch (error) {
+        setAuthError(error instanceof Error ? error.message : 'Could not reach the local server.');
+      }
+    })();
   }, []);
 
   useEffect(() => {
-    void api.getLatestSessions()
-      .then((items) => {
-        setLastSessions(items as Partial<Record<TrainingMode, Session>>);
-      })
-      .catch((error) => {
-        if ((error as Error)?.name !== 'AbortError') {
-          console.warn('Could not load latest sessions:', error);
-        }
-      });
-  }, [authEpoch]);
+    const handleUnauthorized = () => {
+      setNeedsLogin(true);
+      setAuthError('');
+    };
+    window.addEventListener(UNAUTHORIZED_EVENT, handleUnauthorized);
+    return () => window.removeEventListener(UNAUTHORIZED_EVENT, handleUnauthorized);
+  }, []);
 
-  const selectTab = (tab: ActiveTab) => {
-    setCompletedSession(null);
-    setSaveError('');
-    setActiveTab(tab);
-    setActiveMode(tab === 'HISTORY' || tab === 'PROGRESS' ? null : tab);
-  };
+  useEffect(() => {
+    if (!hasUnsavedWork) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [hasUnsavedWork]);
 
-  const persistSession = async (session: Session) => {
-    try {
-      await api.saveSession(session);
-      setSaveError('');
-    } catch (error) {
-      setSaveError(`Session completed but could not be saved: ${(error as Error).message}`);
-    }
-  };
-
-  const handleSessionComplete = async (session: Session) => {
-    await persistSession(session);
-    setLastSessions((current) => ({ ...current, [session.mode]: session }));
+  const handleSessionComplete = (session: Session) => {
+    setLastSessions(prev => ({ ...prev, [session.mode]: session }));
     setCompletedSession(session);
   };
 
-  const handleUnlock = async (passcode: string) => {
-    await api.login(passcode);
-    setNeedsLogin(false);
-    setSaveError('');
-    setAuthEpoch((value) => value + 1);
+  const handleRestart = (mode: TrainingMode) => {
+    setCompletedSession(null);
+    setActiveMode(mode);
   };
 
-  const handleLock = () => {
-    void api.logout();
-    setNeedsLogin(true);
+  const setModeDirty = (mode: TrainingMode, dirty: boolean) => {
+    setDirtyModes(prev => (prev[mode] === dirty ? prev : { ...prev, [mode]: dirty }));
   };
 
-  if (needsLogin) return <PasscodeGate onUnlock={handleUnlock} />;
+  const selectTab = (tab: ActiveTab) => {
+    setActiveTab(tab);
+    if (tab === 'HISTORY' || tab === 'PROGRESS') {
+      setActiveMode(null);
+    } else if (tab === 'LIVE_COACH') {
+      setActiveMode('LIVE_COACH');
+    } else if (tab === 'CONVERSATION') {
+      setActiveMode('CONVERSATION');
+    } else if (tab === 'INTERVIEW') {
+      setActiveMode('INTERVIEW');
+    }
+  };
+
+  const lock = async () => {
+    if (hasUnsavedWork && !window.confirm('You have an in-progress session. Locking now will leave this page and may lose unsaved work. Continue?')) {
+      return;
+    }
+    try {
+      await api.logout();
+    } finally {
+      setNeedsLogin(true);
+      setAuthError('');
+    }
+  };
+
+  if (authError) {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-6 bg-[var(--color-canvas)]">
+        <div className="empty-state max-w-md">
+          <div className="flex items-center justify-center gap-2 text-red-700 mb-2">
+            <AlertCircle className="w-5 h-5" />
+            <p className="text-sm font-bold">Server not available</p>
+          </div>
+          <p className="text-sm text-[var(--color-muted)]">{authError}</p>
+          <p className="text-sm text-[var(--color-muted)] mt-3">
+            Start the app with <code>npm run dev:all</code> and keep the local API running.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (needsLogin) {
+    return (
+      <PasscodeGate
+        onUnlock={async (passcode) => {
+          await api.login(passcode);
+          setNeedsLogin(false);
+          setAuthError('');
+        }}
+      />
+    );
+  }
 
   return (
-    <div className="app-shell">
+    <div className="min-h-screen bg-[var(--color-canvas)]">
       <Navbar
         activeTab={activeTab}
         setActiveTab={selectTab}
-        onLock={handleLock}
+        onLock={() => void lock()}
       />
 
-      <main className="flex-1 w-full max-w-6xl mx-auto px-4 lg:px-8 py-6">
-        {saveError && completedSession && (
-          <div className="interview-error save-error" role="alert">
-            <AlertCircle className="w-4 h-4" />
-            <span>{saveError}</span>
-            <button onClick={() => void persistSession(completedSession)} className="link-button">
-              Retry save
-            </button>
-          </div>
-        )}
-
-        {activeTab === 'HISTORY' ? (
-          <SessionHistory onPractice={(mode) => selectTab(mode)} />
-        ) : activeTab === 'PROGRESS' ? (
-          <ProgressDashboard />
-        ) : completedSession ? (
-          <SessionComplete
-            session={completedSession}
-            onRetry={() => setCompletedSession(null)}
-            onDone={() => setCompletedSession(null)}
-          />
-        ) : (
-          <ModesHub
-            activeMode={activeMode}
-            onClearActiveMode={() => setActiveMode(null)}
-            onSessionComplete={handleSessionComplete}
-            previousAttemptSession={activeMode ? lastSessions[activeMode] ?? null : null}
-          />
-        )}
+      <main className="max-w-[76rem] mx-auto px-4 sm:px-6 py-6 sm:py-8">
+        <div className="animate-fade-in">
+          {completedSession ? (
+            <SessionComplete
+              session={completedSession}
+              onRetry={() => handleRestart(completedSession.mode)}
+              onDone={() => {
+                setCompletedSession(null);
+                setActiveMode(null);
+                setActiveTab('HISTORY');
+              }}
+            />
+          ) : (
+            <>
+              <div style={{ display: activeTab === 'HISTORY' ? 'block' : 'none' }}>
+                <SessionHistory
+                  onPractice={(mode) => {
+                    setCompletedSession(null);
+                    selectTab(mode);
+                  }}
+                />
+              </div>
+              <div style={{ display: activeTab === 'PROGRESS' ? 'block' : 'none' }}>
+                <ProgressDashboard />
+              </div>
+              <div style={{ display: activeTab === 'HISTORY' || activeTab === 'PROGRESS' ? 'none' : 'block' }}>
+                <ModesHub
+                  onSessionComplete={handleSessionComplete}
+                  activeMode={activeMode}
+                  activeTab={activeTab}
+                  onClearActiveMode={() => {
+                    setActiveMode(null);
+                    setActiveTab('LIVE_COACH');
+                  }}
+                  previousAttemptSession={activeMode ? (lastSessions[activeMode] ?? null) : null}
+                  onDirtyChange={setModeDirty}
+                />
+              </div>
+            </>
+          )}
+        </div>
       </main>
+
+      <footer className="max-w-[76rem] mx-auto px-4 sm:px-6 pb-8">
+        <p className="text-[11px] text-center text-[var(--color-muted)]">
+          Voice sessions are evaluated by your configured AI provider. Camera and microphone are requested only when a live session starts.
+        </p>
+      </footer>
     </div>
   );
 };
